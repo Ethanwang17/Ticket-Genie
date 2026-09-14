@@ -19,6 +19,9 @@ HOUSESEATS_PASSWORD = os.environ.get('HOUSESEATS_PASSWORD')
 DISCORD_BOT_TOKEN = os.environ.get('HOUSESEATS_DISCORD_BOT_TOKEN')
 DISCORD_CHANNEL_ID = int(os.environ.get('HOUSESEATS_DISCORD_CHANNEL_ID'))
 
+# (connect timeout, read timeout) in seconds for all normal HTTP requests.
+HTTP_TIMEOUT = (10, 30)
+
 # Set enhanced logging configuration
 logging.basicConfig(
 	level=logging.INFO,
@@ -62,7 +65,12 @@ def send_pushover_notification(message, title=None, url=None, image_url=None):
 
     try:
         # If files is provided, requests sends a multipart/form-data request
-        response = requests.post("https://api.pushover.net/1/messages.json", data=data, files=files if files else None)
+        response = requests.post(
+            "https://api.pushover.net/1/messages.json",
+            data=data,
+            files=files if files else None,
+            timeout=HTTP_TIMEOUT,
+        )
         response.raise_for_status()
         logger.info(f"Pushover notification sent: {title}")
     except Exception as e:
@@ -138,6 +146,8 @@ def scrape_and_process():
 	logger.info("Starting HouseSeats scrape and process cycle")
 	# Initialize the database
 	initialize_database()
+	# Keep this available to finally even when Session() or a request fails.
+	session = None
 
 	try:
 		# Base URLs
@@ -165,7 +175,7 @@ def scrape_and_process():
 
 		# Send POST request to login
 		logger.info("Attempting to login to HouseSeats...")
-		response = session.post(login_url, data=login_data, headers=headers)
+		response = session.post(login_url, data=login_data, headers=headers, timeout=HTTP_TIMEOUT)
 		
 		if response.status_code != 200:
 			logger.error(f"HouseSeats login failed with status code: {response.status_code}")
@@ -176,7 +186,8 @@ def scrape_and_process():
 		# Fetch the upcoming shows page
 		logger.info("Fetching upcoming shows from HouseSeats...")
 		shows_url = 'https://lv.houseseats.com/member/ajax/upcoming-shows.bv?supersecret=&search=&sortField=&startMonthYear=&endMonthYear=&startDate=&endDate=&start=0'
-		shows_response = session.get(shows_url, headers=headers)
+		shows_response = session.get(shows_url, headers=headers, timeout=HTTP_TIMEOUT)
+		shows_response.raise_for_status()
 		
 		# Find all show titles and IDs within h1 tags
 		pattern = r'<h1><a href="./tickets/view/\?showid=(\d+)">(.*?)</a></h1>'
@@ -237,6 +248,8 @@ def scrape_and_process():
 			bot.loop
 		)
 	finally:
+		if session is not None:
+			session.close()
 		logger.info("HouseSeats scrape and process cycle completed")
 
 # Modify the BlacklistButton class to include show_name

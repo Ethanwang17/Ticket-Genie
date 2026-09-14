@@ -30,6 +30,9 @@ DISCORD_BOT_TOKEN = os.environ.get('FILLASEAT_DISCORD_BOT_TOKEN')
 DISCORD_CHANNEL_ID = int(os.environ.get('FILLASEAT_DISCORD_CHANNEL_ID'))
 PST_TIMEZONE = pytz.timezone('America/Los_Angeles')
 
+# (connect timeout, read timeout) in seconds for all normal HTTP requests.
+HTTP_TIMEOUT = (10, 30)
+
 # Verify credentials are set (log at module initialization)
 if not USERNAME or not PASSWORD:
 	import logging
@@ -128,7 +131,12 @@ def send_pushover_notification(message, title=None, url=None, image_url=None):
 
     try:
         # If files is provided, requests sends a multipart/form-data request
-        response = requests.post("https://api.pushover.net/1/messages.json", data=data, files=files if files else None)
+        response = requests.post(
+            "https://api.pushover.net/1/messages.json",
+            data=data,
+            files=files if files else None,
+            timeout=HTTP_TIMEOUT,
+        )
         response.raise_for_status()
         logger.info(f"Pushover notification sent: {title}")
     except Exception as e:
@@ -149,7 +157,7 @@ def get_sessid(session, headers):
 	"""
 	Fetch the login page and extract the sessid value.
 	"""
-	response = session.get(LOGIN_PAGE_URL, headers=headers)
+	response = session.get(LOGIN_PAGE_URL, headers=headers, timeout=HTTP_TIMEOUT)
 	if response.status_code != 200:
 		raise Exception(f"Failed to retrieve login page. Status code: {response.status_code}")
 	
@@ -172,7 +180,7 @@ def login(session, headers, sessid, username, password):
 		'submit': 'Login'
 	}
 	
-	response = session.post(LOGIN_ACTION_URL, data=payload, headers=headers)
+	response = session.post(LOGIN_ACTION_URL, data=payload, headers=headers, timeout=HTTP_TIMEOUT)
 	if response.status_code != 200:
 		logger.error(f"FillASeat login request failed. Status code: {response.status_code}")
 		raise Exception(f"Login request failed. Status code: {response.status_code}")
@@ -219,7 +227,7 @@ def fetch_events(session, headers):
 	timestamp = int(time.time() * 1000)
 	events_url = EVENTS_URL_TEMPLATE.format(timestamp=timestamp)
 	
-	response = session.get(events_url, headers=headers)
+	response = session.get(events_url, headers=headers, timeout=HTTP_TIMEOUT)
 	
 	# Check for auth errors
 	if response.status_code in (401, 403):
@@ -442,7 +450,7 @@ async def fillaseat_task():
 				if random.random() < 0.1:  # 10% chance
 					try:
 						logger.info("Performing random dashboard visit to mimic human behavior...")
-						session.get("https://www.fillaseatlasvegas.com/account/index.php", headers=headers)
+						session.get("https://www.fillaseatlasvegas.com/account/index.php", headers=headers, timeout=HTTP_TIMEOUT)
 						await asyncio.sleep(random.uniform(1, 3))  # Pause like a human reading
 					except Exception as e:
 						logger.warning(f"Random dashboard visit failed: {e}")
