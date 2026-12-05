@@ -12,8 +12,10 @@ from discord.ui import Button, View
 import logging
 import asyncio
 from supabase_client import SupabaseDB
-from requests.utils import dict_from_cookiejar, cookiejar_from_dict
-from fake_useragent import UserAgent
+from scraper_common import (
+	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, ReturningShowFilter, ShowCountGuard, cookie_path,
+	is_valid_show_id, load_cookies, next_poll_seconds, page_headers, pick_shows_to_alert, save_cookies, xhr_headers,
+)
 
 logging.basicConfig(
 	level=logging.INFO,
@@ -44,10 +46,8 @@ LOGIN_ACTION_URL = 'https://www.fillaseatlasvegas.com/login.php'  # Action URL f
 EVENTS_URL_TEMPLATE = 'https://www.fillaseatlasvegas.com/account/event_json.php?callback=getEventsSelect_cb&_={timestamp}'
 
 # Cookie persistence - use the volume path if it exists (Docker), else local file
-if os.path.exists("/app/data"):
-    COOKIES_PATH = "/app/data/fillaseat_cookies.json"
-else:
-    COOKIES_PATH = "fillaseat_cookies.json"
+COOKIES_PATH = cookie_path("fillaseat_cookies.json")
+ACCOUNT_URL = "https://www.fillaseatlasvegas.com/account/index.php"
 
 class FillASeatAuthError(Exception):
 	pass
@@ -56,46 +56,21 @@ class FillASeatAuthError(Exception):
 session = requests.Session()
 
 def load_session_cookies(session, path=COOKIES_PATH):
-	try:
-		if os.path.exists(path):
-			with open(path, "r") as f:
-				data = json.load(f)
-			session.cookies = cookiejar_from_dict(data)
-			logger.info(f"Loaded FillASeat cookies from {path}")
-	except Exception as e:
-		logger.warning(f"Failed to load FillASeat cookies: {e}")
+	load_cookies(session, path)
 
 def save_session_cookies(session, path=COOKIES_PATH):
-	try:
-		with open(path, "w") as f:
-			json.dump(dict_from_cookiejar(session.cookies), f)
-		logger.info(f"Saved FillASeat cookies to {path}")
-	except Exception as e:
-		logger.warning(f"Failed to save FillASeat cookies: {e}")
+	save_cookies(session, path)
 
 # Load cookies if they exist
 load_session_cookies(session)
 
-# Initialize FakeUserAgent
-ua = UserAgent()
+show_count_guard = ShowCountGuard("FillASeat")
+returning_show_filter = ReturningShowFilter("FillASeat")
+login_backoff = LoginBackoff("FillASeat")
+failure_alerts = FailureAlerts("FillASeat")
 
-def get_random_headers():
-    """Generate random headers for requests."""
-    return {
-        'User-Agent': ua.random,
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.5',
-        'Accept-Encoding': 'gzip, deflate, br',
-        'Connection': 'keep-alive',
-        'Upgrade-Insecure-Requests': '1',
-        'Sec-Fetch-Dest': 'document',
-        'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Site': 'same-origin',
-        'Referer': LOGIN_PAGE_URL
-    }
-
-# Initial headers
-headers = get_random_headers()
+# One fixed set of page headers for the life of the process
+headers = page_headers(referer=LOGIN_PAGE_URL)
 
 # Add Pushover notification function
 def send_pushover_notification(message, title=None, url=None, image_url=None):
@@ -227,7 +202,11 @@ def fetch_events(session, headers):
 	timestamp = int(time.time() * 1000)
 	events_url = EVENTS_URL_TEMPLATE.format(timestamp=timestamp)
 	
-	response = session.get(events_url, headers=headers, timeout=HTTP_TIMEOUT)
+	# The events list is loaded by the account page's JavaScript, so send the
+	# headers a script request from that page would carry.
+	events_headers = xhr_headers(referer=ACCOUNT_URL)
+	events_headers.pop("X-Requested-With")  # JSONP loads through a <script> tag, which doesn't send it
+	response = session.get(events_url, headers=events_headers, timeout=HTTP_TIMEOUT)
 	
 	# Check for auth errors
 	if response.status_code in (401, 403):
@@ -262,20 +241,9 @@ def fetch_events(session, headers):
 	
 	return events
 
-def delete_all_fillaseat_shows():
-	logger.info("Clearing all current FillASeat shows from database")
-	db.delete_all_fillaseat_current_shows()
-	logger.info("Database cleared successfully")
-
-def insert_fillaseat_shows(shows):
-	logger.info(f"Inserting {len(shows)} current FillASeat shows into database")
-	db.insert_fillaseat_current_shows(shows)
-	logger.info("Shows inserted successfully")
-
-def initialize_database():
-	# Tables are created via Supabase dashboard/SQL
-	# This function is kept for compatibility but no longer creates tables
-	pass
+def replace_current_fillaseat_shows(shows):
+	logger.info(f"Updating current FillASeat shows in database ({len(shows)} listed)")
+	db.replace_fillaseat_current_shows(shows)
 
 async def send_discord_message(message_text=None, embeds=None):
 	try:
@@ -359,7 +327,7 @@ async def notify_users_about_new_shows(new_shows):
 		if show_info['image_url']:
 			# Validate image URL before setting
 			try:
-				image_response = session.head(show_info['image_url'], timeout=5)
+				image_response = await asyncio.to_thread(session.head, show_info['image_url'], timeout=5)
 				if image_response.status_code == 200:
 					embed.set_image(url=show_info['image_url'])
 				else:
@@ -370,7 +338,8 @@ async def notify_users_about_new_shows(new_shows):
 		await send_discord_message(embeds=[embed])
 
 		# Send Pushover notification
-		send_pushover_notification(
+		await asyncio.to_thread(
+			send_pushover_notification,
 			message=f"{show_info['name']}",
 			title="🎟️ Fill A Seat Alert",
 			url=show_info['url'],
@@ -390,7 +359,7 @@ async def notify_users_about_new_shows(new_shows):
 
 	# Get blacklists and send DMs
 	logger.info(f"Found {len(users_to_notify)} users to potentially notify")
-	user_blacklists = db.get_fillaseat_user_blacklists_for_shows(list(new_shows.keys()))
+	user_blacklists = await asyncio.to_thread(db.get_fillaseat_user_blacklists_for_shows, list(new_shows.keys()))
 	logger.info(f"Retrieved blacklists for {len(user_blacklists)} users")
 
 	for user in users_to_notify:
@@ -414,18 +383,100 @@ async def notify_users_about_new_shows(new_shows):
 
 	logger.info("Completed FillASeat show notifications to all users")
 
-@tasks.loop(minutes=random.randint(2, 3))
+def fetch_events_logging_in_if_needed():
+	"""Fetch the events, logging in only when the site has dropped the session.
+
+	Raises if a login is needed but on hold after rejected logins, or if the
+	site rejects the login."""
+	try:
+		# Occasionally visit the dashboard to look human
+		if random.random() < 0.1:  # 10% chance
+			try:
+				logger.info("Performing random dashboard visit to mimic human behavior...")
+				session.get(ACCOUNT_URL, headers=headers, timeout=HTTP_TIMEOUT)
+				time.sleep(random.uniform(1, 3))  # Pause like a human reading
+			except Exception as e:
+				logger.warning(f"Random dashboard visit failed: {e}")
+
+		events = fetch_events(session, headers)
+		if events:
+			return events
+		if login_backoff.recently_logged_in():
+			# We logged in recently, so the session is fine and the list may really
+			# be empty. Don't log in again every cycle; the show-count guard decides.
+			return events
+		reason = "received 0 events"
+	except FillASeatAuthError as e:
+		reason = str(e)
+
+	if not login_backoff.can_try():
+		raise Exception(login_backoff.hold_message())
+
+	logger.info(f"FillASeat session not valid ({reason}), logging in")
+	sessid = get_sessid(session, headers)
+	login_response = login(session, headers, sessid, USERNAME, PASSWORD)
+	if not is_login_successful(login_response):
+		login_backoff.failed()
+		raise Exception("login was rejected")
+	login_backoff.succeeded()
+	save_session_cookies(session)
+	# Short random delay after login
+	time.sleep(random.uniform(2, 5))
+	return fetch_events(session, headers)
+
+def scrape_fillaseat():
+	"""One scrape cycle. Blocking (HTTP and database calls), so it runs in a
+	worker thread. Returns (new_shows, alert_message); new_shows is None when the
+	show-count guard held the scrape back. Raises on failure."""
+	events = fetch_events_logging_in_if_needed()
+
+	# Process events, skipping rows without a usable ID or name
+	current_shows = {}
+	for event in events:
+		event_id = str(event.get('e', ''))
+		show_name = event.get('s')
+		if not is_valid_show_id(event_id) or not show_name:
+			logger.warning(f"Skipping FillASeat event with unexpected data (keys: {sorted(event)})")
+			continue
+		show_url = f"https://www.fillaseatlasvegas.com/account/event_info.php?eid={event_id}"
+		image_url = f"https://static.fillaseat.com/images/events/{event_id}_std.jpg"
+
+		current_shows[event_id] = {
+			'name': show_name,
+			'url': show_url,
+			'image_url': image_url
+		}
+
+	# Raises on a database error, so a failed read never looks like "no shows"
+	existing_shows = get_existing_shows()
+
+	# Don't let an empty or partial scrape replace the stored shows
+	accept, alert = show_count_guard.check(len(current_shows), len(existing_shows))
+	if not accept:
+		return None, alert
+
+	# Decide what's new before the history is updated
+	known_ids = db.get_fillaseat_known_ids(current_shows.keys())
+	new_show_ids = pick_shows_to_alert(current_shows.keys(), existing_shows.keys(), known_ids, returning_show_filter)
+	new_shows = {show_id: current_shows[show_id] for show_id in new_show_ids}
+	logger.info(f"Found {len(new_shows)} new shows out of {len(current_shows)} total shows")
+
+	# Update database
+	add_to_fillaseat_all_shows(current_shows)
+	replace_current_fillaseat_shows(current_shows)
+	return new_shows, None
+
+@tasks.loop(seconds=POLL_MIN_SECONDS)
 async def fillaseat_task():
+	# Pick a fresh random wait before the next cycle
+	fillaseat_task.change_interval(seconds=next_poll_seconds())
+
 	current_time = datetime.now(PST_TIMEZONE)
 	logger.info(f"FillASeat task started at {current_time.strftime('%Y-%m-%d %H:%M:%S PST')}")
-	
-	# Randomize start/end window slightly each day/run
-	# This uses a simple fixed randomness per cycle, effectively jittering the boundary
-	# For more robust daily shifts, we'd need state persistence, but this adds noise.
+
 	start_hour = 6
 	end_hour = 17
-	
-	# Only proceed if we are roughly in the window
+
 	if start_hour <= current_time.hour < end_hour:
 		# Add a small chance to skip a cycle entirely to simulate a "break"
 		if random.random() < 0.02:  # 2% chance to skip (take a break)
@@ -433,90 +484,18 @@ async def fillaseat_task():
 			return
 
 		logger.info("Within operating hours (6 AM - 5 PM PST), proceeding with scraping")
-		
-		# Randomly rotate headers occasionally
-		if random.random() < 0.05:  # 5% chance per cycle
-			global headers
-			headers = get_random_headers()
-			logger.info("Rotated user agent and headers")
 
 		try:
-			login_needed = False
-			events = []
-			
-			# 1. Try to fetch events using existing session
-			try:
-				# Occasionally visit the dashboard to look human
-				if random.random() < 0.1:  # 10% chance
-					try:
-						logger.info("Performing random dashboard visit to mimic human behavior...")
-						session.get("https://www.fillaseatlasvegas.com/account/index.php", headers=headers, timeout=HTTP_TIMEOUT)
-						await asyncio.sleep(random.uniform(1, 3))  # Pause like a human reading
-					except Exception as e:
-						logger.warning(f"Random dashboard visit failed: {e}")
+			new_shows, alert = await asyncio.to_thread(scrape_fillaseat)
+			if new_shows is None:
+				# The show-count guard held this scrape back; it alerts on its own
+				if alert:
+					await send_discord_message(alert)
+			else:
+				recovered = failure_alerts.success()
+				if recovered:
+					await send_discord_message(recovered)
 
-				events = fetch_events(session, headers)
-				
-				# If we get 0 events, the session might be stale even though it didn't error
-				# Force a fresh login to verify
-				if len(events) == 0:
-					logger.info("Received 0 events - attempting fresh login")
-					login_needed = True
-			except FillASeatAuthError as e:
-				logger.info(f"FillASeat session expired, logging in")
-				login_needed = True
-			except Exception as e:
-				# Other network or parsing errors can also trigger login as a fallback
-				logger.error(f"Error fetching FillASeat events: {e}")
-				login_needed = True
-
-			# 2. Login if needed
-			if login_needed:
-				try:
-					# Get sessid and login
-					sessid = get_sessid(session, headers)
-					login_response = login(session, headers, sessid, USERNAME, PASSWORD)
-					
-					if is_login_successful(login_response):
-						save_session_cookies(session)
-						# Short random delay after login
-						await asyncio.sleep(random.uniform(2, 5))
-						events = fetch_events(session, headers)
-					else:
-						logger.error("FillASeat login failed, skipping this cycle")
-						return
-				except Exception as e:
-					logger.error(f"Login attempt failed: {e}")
-					return
-
-			# 3. Process events
-			current_shows = {}
-			
-			for event in events:
-				event_id = event.get('e', 'N/A')
-				show_name = event.get('s', 'N/A')
-				show_url = f"https://www.fillaseatlasvegas.com/account/event_info.php?eid={event_id}"
-				image_url = f"https://static.fillaseat.com/images/events/{event_id}_std.jpg"
-				
-				current_shows[event_id] = {
-					'name': show_name,
-					'url': show_url,
-					'image_url': image_url
-				}
-			
-			# Get existing shows before updating
-			existing_shows = get_existing_shows()
-			
-			# Find new shows
-			new_show_ids = set(current_shows.keys()) - set(existing_shows.keys())
-			new_shows = {show_id: current_shows[show_id] for show_id in new_show_ids}
-			logger.info(f"Found {len(new_shows)} new shows out of {len(current_shows)} total shows")
-			
-			# Update database
-			add_to_fillaseat_all_shows(current_shows)
-			delete_all_fillaseat_shows()
-			insert_fillaseat_shows(current_shows)
-			
 			# Notify users about new shows
 			if new_shows:
 				logger.info("New shows found! Preparing notifications...")
@@ -528,7 +507,9 @@ async def fillaseat_task():
 
 		except Exception as e:
 			logger.error(f"An error occurred in fillaseat_task: {e}", exc_info=True)
-			await send_discord_message(f"Error in FillASeat bot: {e}")
+			message = failure_alerts.failure(e)
+			if message:
+				await send_discord_message(message)
 
 	else:
 		logger.info(f"Outside operating hours (current: {current_time.hour}:00 PST), skipping scrape")
@@ -539,9 +520,7 @@ async def fillaseat_task():
 async def before_fillaseat_task():
 	logger.info("Waiting for FillASeat bot to be ready...")
 	await bot.wait_until_ready()
-	logger.info("FillASeat bot is ready, initializing database...")
-	initialize_database()  # Initialize the database before starting the task
-	logger.info("FillASeat database initialized, starting periodic task...")
+	logger.info("FillASeat bot is ready, starting periodic task...")
 
 # Add your slash commands here
 @bot.slash_command(name="fillaseat_blacklist_add", description="Add a show to your FillASeat blacklist")

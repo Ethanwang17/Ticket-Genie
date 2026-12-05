@@ -12,6 +12,10 @@ from datetime import datetime
 import random
 import html
 from supabase_client import SupabaseDB
+from scraper_common import (
+	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, ReturningShowFilter, ShowCountGuard, cookie_path,
+	is_valid_show_id, load_cookies, next_poll_seconds, page_headers, pick_shows_to_alert, save_cookies, xhr_headers,
+)
 
 # environment variables
 HOUSESEATS_EMAIL = os.environ.get('HOUSESEATS_EMAIL')
@@ -96,25 +100,14 @@ def get_existing_shows():
 	logger.info(f"Retrieved {len(existing)} existing shows")
 	return existing
 
-def delete_all_current_houseseats_shows():
-	logger.info("Clearing all current HouseSeats shows from database")
-	db.delete_all_houseseats_current_shows()
-	logger.info("Current shows cleared successfully")
-
-def insert_all_current_houseseats_shows(shows):
-	logger.info(f"Inserting {len(shows)} current HouseSeats shows into database")
-	db.insert_houseseats_current_shows(shows)
-	logger.info("Current shows inserted successfully")
+def replace_current_houseseats_shows(shows):
+	logger.info(f"Updating current HouseSeats shows in database ({len(shows)} listed)")
+	db.replace_houseseats_current_shows(shows)
 
 def add_to_houseseats_all_shows(shows):
 	logger.info(f"Adding {len(shows)} shows to HouseSeats all shows history")
 	db.add_to_houseseats_all_shows(shows)
 	logger.info("Shows added to history successfully")
-
-def initialize_database():
-	# Tables are created via Supabase dashboard/SQL
-	# This function is kept for compatibility but no longer creates tables
-	pass
 
 async def send_discord_message(message_text=None, embeds=None):
 	try:
@@ -142,65 +135,176 @@ async def send_user_dm(user: discord.User, embed: discord.Embed, view: View = No
 	except Exception as e:
 		logger.error(f"Error sending DM to user {user.id}: {e}")
 
+class HouseSeatsAuthError(Exception):
+	pass
+
+class HouseSeatsLoggedOut(HouseSeatsAuthError):
+	"""The site sent its login form instead of the shows list."""
+
+class HouseSeatsEmptyList(HouseSeatsAuthError):
+	"""The shows list came back with no shows, which often means a dropped session."""
+
+# Base URLs
+HOUSESEATS_LOGIN_URL = 'https://lv.houseseats.com/member/index.bv'
+HOUSESEATS_IMG_URL = 'https://lv.houseseats.com/resources/media/'
+HOUSESEATS_SHOW_URL = 'https://lv.houseseats.com/member/tickets/view/'
+HOUSESEATS_SHOWS_URL = 'https://lv.houseseats.com/member/ajax/upcoming-shows.bv?supersecret=&search=&sortField=&startMonthYear=&endMonthYear=&startDate=&endDate=&start={start}'
+HOUSESEATS_MAX_PAGES = 10
+HOUSESEATS_SHOW_PATTERN = r'<h1><a href="./tickets/view/\?showid=(\d+)">(.*?)</a></h1>'
+HOUSESEATS_COOKIES_PATH = cookie_path("houseseats_cookies.json")
+
+# One session for the life of the process, so the bot logs in only when the
+# site has dropped the session instead of on every cycle.
+session = None
+show_count_guard = ShowCountGuard("HouseSeats")
+returning_show_filter = ReturningShowFilter("HouseSeats")
+login_backoff = LoginBackoff("HouseSeats")
+failure_alerts = FailureAlerts("HouseSeats")
+
+# Whether the shows endpoint splits its list into pages (via start=). Unknown
+# until a fetch asks for a second page. page_size is the first page's length at
+# that check: when paged, later cycles only ask for more after a full first
+# page; when not paged, the check runs again once the list grows past it.
+houseseats_paging = None
+houseseats_page_size = None
+
+def get_session():
+	global session
+	if session is None:
+		session = requests.Session()
+		load_cookies(session, HOUSESEATS_COOKIES_PATH)
+	return session
+
+def login(session):
+	logger.info("Logging in to HouseSeats...")
+	login_data = {
+		'submit': 'login',
+		'lastplace': '',
+		'email': HOUSESEATS_EMAIL,
+		'password': HOUSESEATS_PASSWORD
+	}
+	response = session.post(
+		HOUSESEATS_LOGIN_URL,
+		data=login_data,
+		headers=page_headers(referer=HOUSESEATS_LOGIN_URL),
+		timeout=HTTP_TIMEOUT,
+	)
+	if response.status_code != 200:
+		raise Exception(f"Login failed with status code: {response.status_code}")
+
+def fetch_page(session, start):
+	"""Return the (show_id, name) pairs on one page of the upcoming shows list.
+
+	Raises HouseSeatsLoggedOut when the reply is the login form."""
+	response = session.get(
+		HOUSESEATS_SHOWS_URL.format(start=start),
+		headers=xhr_headers(referer=HOUSESEATS_LOGIN_URL),
+		timeout=HTTP_TIMEOUT,
+	)
+	response.raise_for_status()
+	text = response.text
+	if 'type="password"' in text.lower() or 'name="password"' in text.lower():
+		raise HouseSeatsLoggedOut("Shows request returned the login form")
+	return re.findall(HOUSESEATS_SHOW_PATTERN, text)
+
+def fetch_shows(session):
+	"""Return the (show_id, name) pairs on every page of the upcoming shows list."""
+	global houseseats_paging, houseseats_page_size
+
+	shows = fetch_page(session, 0)
+	if not shows:
+		raise HouseSeatsEmptyList("Shows request returned no shows")
+
+	if houseseats_paging is False:
+		if len(shows) <= houseseats_page_size:
+			return shows
+		# The list has grown since we decided it isn't paged; check again
+		logger.info(f"HouseSeats list grew to {len(shows)} shows; checking again whether it is paged")
+		houseseats_paging = None
+	elif houseseats_paging and len(shows) < houseseats_page_size:
+		return shows  # the first page wasn't full, so there is no second page
+
+	first_page_size = len(shows)
+	seen_ids = {show_id for show_id, _ in shows}
+	for _ in range(HOUSESEATS_MAX_PAGES - 1):
+		time.sleep(random.uniform(1, 2))
+		page = fetch_page(session, len(shows))
+		new_rows = [row for row in page if row[0] not in seen_ids]
+
+		if houseseats_paging is None:
+			# Does start= give us more shows?
+			houseseats_paging = bool(new_rows)
+			houseseats_page_size = first_page_size
+			if houseseats_paging:
+				logger.info(f"HouseSeats shows list is paged ({first_page_size} per page); fetching every page")
+			else:
+				logger.info(f"HouseSeats shows list is not paged at {first_page_size} shows; fetching only the first page")
+
+		if not new_rows:
+			break
+		shows.extend(new_rows)
+		seen_ids.update(row[0] for row in new_rows)
+		if len(page) < houseseats_page_size:
+			break  # a short page is the last one
+	else:
+		logger.warning(f"HouseSeats: stopped after {HOUSESEATS_MAX_PAGES} pages; there may be more shows")
+
+	return shows
+
+def fetch_shows_logging_in_if_needed(session):
+	"""Fetch the shows, logging in only when the site has dropped the session.
+
+	Raises if a login is needed but on hold after rejected logins, or if the
+	site still sends the login form right after we log in (wrong password)."""
+	try:
+		return fetch_shows(session)
+	except HouseSeatsLoggedOut as e:
+		reason = str(e)
+	except HouseSeatsEmptyList as e:
+		if login_backoff.recently_logged_in():
+			# We logged in recently, so the session is fine; the list may really be
+			# empty. Don't log in again every cycle; the show-count guard decides.
+			return []
+		reason = str(e)
+
+	if not login_backoff.can_try():
+		raise Exception(login_backoff.hold_message())
+
+	logger.info(f"HouseSeats session not valid ({reason}), logging in")
+	login(session)
+	try:
+		shows = fetch_shows(session)
+	except HouseSeatsLoggedOut:
+		login_backoff.failed()
+		raise Exception("login was rejected (the site still shows the login form)")
+	except HouseSeatsEmptyList:
+		shows = []  # logged in but no shows: let the guard decide
+	login_backoff.succeeded()
+	save_cookies(session, HOUSESEATS_COOKIES_PATH)
+	return shows
+
+def post_to_channel(message):
+	"""Send a message from the worker thread to the Discord channel."""
+	if message:
+		asyncio.run_coroutine_threadsafe(send_discord_message(message_text=message), bot.loop)
+
 def scrape_and_process():
 	logger.info("Starting HouseSeats scrape and process cycle")
-	# Initialize the database
-	initialize_database()
-	# Keep this available to finally even when Session() or a request fails.
-	session = None
 
 	try:
-		# Base URLs
-		login_url = 'https://lv.houseseats.com/member/index.bv'
-		base_img_url = 'https://lv.houseseats.com/resources/media/'
-		base_show_url = 'https://lv.houseseats.com/member/tickets/view/'
-		
-		# Create a session object to maintain cookies
-		session = requests.Session()
-		
-		# Prepare login data
-		login_data = {
-			'submit': 'login',
-			'lastplace': '',
-			'email': HOUSESEATS_EMAIL,
-			'password': HOUSESEATS_PASSWORD
-		}
-		
-		headers = {
-			'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-			'Accept': 'application/json, text/plain, */*',
-			'Accept-Language': 'en-US,en;q=0.9',
-			'Referer': 'https://lv.houseseats.com/',
-		}
-
-		# Send POST request to login
-		logger.info("Attempting to login to HouseSeats...")
-		response = session.post(login_url, data=login_data, headers=headers, timeout=HTTP_TIMEOUT)
-		
-		if response.status_code != 200:
-			logger.error(f"HouseSeats login failed with status code: {response.status_code}")
-			raise Exception(f"Login failed with status code: {response.status_code}")
-		
-		logger.info("HouseSeats login successful")
-
-		# Fetch the upcoming shows page
-		logger.info("Fetching upcoming shows from HouseSeats...")
-		shows_url = 'https://lv.houseseats.com/member/ajax/upcoming-shows.bv?supersecret=&search=&sortField=&startMonthYear=&endMonthYear=&startDate=&endDate=&start=0'
-		shows_response = session.get(shows_url, headers=headers, timeout=HTTP_TIMEOUT)
-		shows_response.raise_for_status()
-		
-		# Find all show titles and IDs within h1 tags
-		pattern = r'<h1><a href="./tickets/view/\?showid=(\d+)">(.*?)</a></h1>'
-		shows = re.findall(pattern, shows_response.text)
+		shows = fetch_shows_logging_in_if_needed(get_session())
 		logger.info(f"Found {len(shows)} shows on HouseSeats page")
 		
 		# Create dictionary for scraped shows
 		scraped_shows_dict = {}
 		for show_id, show_name in shows:
 			show_name = html.unescape(show_name.strip())
+			if not is_valid_show_id(show_id):
+				logger.warning(f"Skipping HouseSeats row with unexpected ID {show_id!r}")
+				continue
 			if show_name and 'See All Dates' not in show_name:
-				show_url = f"{base_show_url}?showid={show_id}"
-				image_url = f"{base_img_url}{show_id}.jpg"
+				show_url = f"{HOUSESEATS_SHOW_URL}?showid={show_id}"
+				image_url = f"{HOUSESEATS_IMG_URL}{show_id}.jpg"
 				
 				scraped_shows_dict[show_id] = {
 					'name': show_name,
@@ -210,25 +314,25 @@ def scrape_and_process():
 
 		logger.info(f"Processed {len(scraped_shows_dict)} valid HouseSeats shows")
 
-		# After scraping shows and before checking for new ones
-		logger.info("Adding shows to HouseSeats history...")
-		add_to_houseseats_all_shows(scraped_shows_dict)
-
-		# Get existing shows from the database
+		# Raises on a database error, so a failed read never looks like "no shows"
 		existing_shows = get_existing_shows()
 
-		# Find new shows
-		existing_show_ids = set(existing_shows.keys())
-		scraped_show_ids = set(scraped_shows_dict.keys())
-		new_show_ids = scraped_show_ids - existing_show_ids
+		# Don't let an empty or partial scrape replace the stored shows
+		accept, alert = show_count_guard.check(len(scraped_shows_dict), len(existing_shows))
+		if not accept:
+			post_to_channel(alert)
+			return
+
+		# Decide what's new before the history is updated
+		known_ids = db.get_houseseats_known_ids(scraped_shows_dict.keys())
+		new_show_ids = pick_shows_to_alert(scraped_shows_dict.keys(), existing_shows.keys(), known_ids, returning_show_filter)
 		new_shows = {show_id: scraped_shows_dict[show_id] for show_id in new_show_ids}
 		logger.info(f"Found {len(new_shows)} new shows out of {len(scraped_shows_dict)} total shows")
 
-		# Now erase the database and rewrite it with all the shows just found
-		logger.info("Updating current shows in database...")
-		delete_all_current_houseseats_shows()
-		insert_all_current_houseseats_shows(scraped_shows_dict)
+		add_to_houseseats_all_shows(scraped_shows_dict)
+		replace_current_houseseats_shows(scraped_shows_dict)
 		logger.info("Database updated successfully")
+		post_to_channel(failure_alerts.success())
 
 		# Notify users via DMs if there are new shows
 		if new_shows:
@@ -241,15 +345,9 @@ def scrape_and_process():
 			logger.info("No new shows found in this cycle")
 
 	except Exception as e:
-		error_message = f"An error occurred in HouseSeats scraping: {e}"
-		logger.error(error_message, exc_info=True)
-		asyncio.run_coroutine_threadsafe(
-			send_discord_message(message_text=error_message),
-			bot.loop
-		)
+		logger.error(f"An error occurred in HouseSeats scraping: {e}", exc_info=True)
+		post_to_channel(failure_alerts.failure(e))
 	finally:
-		if session is not None:
-			session.close()
 		logger.info("HouseSeats scrape and process cycle completed")
 
 # Modify the BlacklistButton class to include show_name
@@ -308,7 +406,8 @@ async def notify_users_about_new_shows(new_shows):
 		await send_discord_message(embeds=[embed])
 
 		# Send Pushover notification
-		send_pushover_notification(
+		await asyncio.to_thread(
+			send_pushover_notification,
 			message=f"{show_info['name']}",
 			title="🎟️ House Seats Alert",
 			url=show_info['url'],
@@ -330,7 +429,7 @@ async def notify_users_about_new_shows(new_shows):
 	logger.info(f"Found {len(users_to_notify)} users to potentially notify")
 
 	# Fetch blacklists
-	user_blacklists = db.get_houseseats_user_blacklists_for_shows(list(new_shows.keys()))
+	user_blacklists = await asyncio.to_thread(db.get_houseseats_user_blacklists_for_shows, list(new_shows.keys()))
 	logger.info(f"Retrieved blacklists for {len(user_blacklists)} users")
 
 	# Iterate over users and send DMs excluding blacklisted shows
@@ -368,8 +467,11 @@ async def notify_users_about_new_shows(new_shows):
 
 	logger.info("Completed HouseSeats show notifications to all users")
 
-@tasks.loop(minutes=random.randint(2, 3))
+@tasks.loop(seconds=POLL_MIN_SECONDS)
 async def scraping_task():
+	# Pick a fresh random wait before the next cycle
+	scraping_task.change_interval(seconds=next_poll_seconds())
+
 	# Get current time in PST
 	current_time = datetime.now(PST_TIMEZONE)
 	logger.info(f"HouseSeats task started at {current_time.strftime('%Y-%m-%d %H:%M:%S PST')}")

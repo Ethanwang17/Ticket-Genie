@@ -35,61 +35,75 @@ class SupabaseDB:
         # We'll define the schema there
         pass
     
-    # HouseSeats operations
+    # ------------------------------------------------------------------
+    # Scrape-cycle operations. Unlike the slash-command helpers below, these
+    # raise on any database error: the scrape cycle must stop rather than
+    # mistake a failed read for "no shows stored" and alert on every show.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _rows(shows: Dict[str, Dict]) -> List[Dict]:
+        return [
+            {'id': show_id, 'name': info['name'], 'url': info['url'], 'image_url': info['image_url']}
+            for show_id, info in shows.items()
+        ]
+
+    def _get_current_shows(self, site: str) -> Dict[str, Dict]:
+        response = self.client.table(f'{site}_current_shows').select('*').execute()
+        return {row['id']: {'name': row['name'], 'url': row['url'], 'image_url': row['image_url']}
+                for row in response.data}
+
+    def _get_known_ids(self, site: str, show_ids) -> set:
+        """IDs from show_ids that are already in the all-shows history."""
+        show_ids = list(show_ids)
+        if not show_ids:
+            return set()
+        response = self.client.table(f'{site}_all_shows').select('id').in_('id', show_ids).execute()
+        return {row['id'] for row in response.data}
+
+    def _add_to_all_shows(self, site: str, shows: Dict[str, Dict]):
+        if shows:
+            self.client.table(f'{site}_all_shows').upsert(self._rows(shows), on_conflict='id').execute()
+            logger.info(f"Upserted {len(shows)} {site} all shows")
+
+    def _replace_current_shows(self, site: str, shows: Dict[str, Dict]):
+        """Make the current-shows table match shows.
+
+        Upserts first, then deletes only the rows that are no longer listed, so a
+        failure part-way never leaves the table empty."""
+        if not shows:
+            raise ValueError("Refusing to replace current shows with an empty list")
+        table = f'{site}_current_shows'
+        self.client.table(table).upsert(self._rows(shows), on_conflict='id').execute()
+        self.client.table(table).delete().not_.in_('id', list(shows.keys())).execute()
+        logger.info(f"Replaced {site} current shows ({len(shows)} listed)")
+
     def get_houseseats_existing_shows(self) -> Dict[str, Dict]:
-        """Get existing HouseSeats shows"""
-        try:
-            response = self.client.table('houseseats_current_shows').select('*').execute()
-            return {row['id']: {'name': row['name'], 'url': row['url'], 'image_url': row['image_url']} 
-                   for row in response.data}
-        except Exception as e:
-            logger.error(f"Error fetching existing HouseSeats shows: {e}")
-            return {}
-    
-    def delete_all_houseseats_current_shows(self):
-        """Delete all current HouseSeats shows"""
-        try:
-            response = self.client.table('houseseats_current_shows').delete().neq('id', '').execute()
-            logger.info("Deleted all current HouseSeats shows")
-        except Exception as e:
-            logger.error(f"Error deleting current HouseSeats shows: {e}")
-    
-    def insert_houseseats_current_shows(self, shows: Dict[str, Dict]):
-        """Insert current HouseSeats shows"""
-        try:
-            data = [
-                {
-                    'id': show_id,
-                    'name': show_info['name'],
-                    'url': show_info['url'],
-                    'image_url': show_info['image_url']
-                }
-                for show_id, show_info in shows.items()
-            ]
-            if data:
-                response = self.client.table('houseseats_current_shows').insert(data).execute()
-                logger.info(f"Inserted {len(data)} HouseSeats current shows")
-        except Exception as e:
-            logger.error(f"Error inserting HouseSeats current shows: {e}")
-    
+        return self._get_current_shows('houseseats')
+
+    def get_houseseats_known_ids(self, show_ids) -> set:
+        return self._get_known_ids('houseseats', show_ids)
+
     def add_to_houseseats_all_shows(self, shows: Dict[str, Dict]):
-        """Add shows to HouseSeats all shows table (with upsert)"""
-        try:
-            data = [
-                {
-                    'id': show_id,
-                    'name': show_info['name'],
-                    'url': show_info['url'],
-                    'image_url': show_info['image_url']
-                }
-                for show_id, show_info in shows.items()
-            ]
-            if data:
-                response = self.client.table('houseseats_all_shows').upsert(data, on_conflict='id').execute()
-                logger.info(f"Upserted {len(data)} HouseSeats all shows")
-        except Exception as e:
-            logger.error(f"Error upserting HouseSeats all shows: {e}")
-    
+        self._add_to_all_shows('houseseats', shows)
+
+    def replace_houseseats_current_shows(self, shows: Dict[str, Dict]):
+        self._replace_current_shows('houseseats', shows)
+
+    def get_fillaseat_existing_shows(self) -> Dict[str, Dict]:
+        return self._get_current_shows('fillaseat')
+
+    def get_fillaseat_known_ids(self, show_ids) -> set:
+        return self._get_known_ids('fillaseat', show_ids)
+
+    def add_to_fillaseat_all_shows(self, shows: Dict[str, Dict]):
+        self._add_to_all_shows('fillaseat', shows)
+
+    def replace_fillaseat_current_shows(self, shows: Dict[str, Dict]):
+        self._replace_current_shows('fillaseat', shows)
+
+    # ------------------------------------------------------------------
+    # Slash-command helpers: these log errors and return empty results.
+    # ------------------------------------------------------------------
     def add_houseseats_user_blacklist(self, user_id: int, show_id: str):
         """Add a show to user's HouseSeats blacklist"""
         try:
@@ -190,61 +204,6 @@ class SupabaseDB:
         except Exception as e:
             logger.error(f"Error fetching HouseSeats all shows: {e}")
             return []
-    
-    # FillASeat operations
-    def get_fillaseat_existing_shows(self) -> Dict[str, Dict]:
-        """Get existing FillASeat shows"""
-        try:
-            response = self.client.table('fillaseat_current_shows').select('*').execute()
-            return {row['id']: {'name': row['name'], 'url': row['url'], 'image_url': row['image_url']} 
-                   for row in response.data}
-        except Exception as e:
-            logger.error(f"Error fetching existing FillASeat shows: {e}")
-            return {}
-    
-    def delete_all_fillaseat_current_shows(self):
-        """Delete all current FillASeat shows"""
-        try:
-            response = self.client.table('fillaseat_current_shows').delete().neq('id', '').execute()
-            logger.info("Deleted all current FillASeat shows")
-        except Exception as e:
-            logger.error(f"Error deleting current FillASeat shows: {e}")
-    
-    def insert_fillaseat_current_shows(self, shows: Dict[str, Dict]):
-        """Insert current FillASeat shows"""
-        try:
-            data = [
-                {
-                    'id': show_id,
-                    'name': show_info['name'],
-                    'url': show_info['url'],
-                    'image_url': show_info['image_url']
-                }
-                for show_id, show_info in shows.items()
-            ]
-            if data:
-                response = self.client.table('fillaseat_current_shows').insert(data).execute()
-                logger.info(f"Inserted {len(data)} FillASeat current shows")
-        except Exception as e:
-            logger.error(f"Error inserting FillASeat current shows: {e}")
-    
-    def add_to_fillaseat_all_shows(self, shows: Dict[str, Dict]):
-        """Add shows to FillASeat all shows table (with upsert)"""
-        try:
-            data = [
-                {
-                    'id': show_id,
-                    'name': show_info['name'],
-                    'url': show_info['url'],
-                    'image_url': show_info['image_url']
-                }
-                for show_id, show_info in shows.items()
-            ]
-            if data:
-                response = self.client.table('fillaseat_all_shows').upsert(data, on_conflict='id').execute()
-                logger.info(f"Upserted {len(data)} FillASeat all shows")
-        except Exception as e:
-            logger.error(f"Error upserting FillASeat all shows: {e}")
     
     def add_fillaseat_user_blacklist(self, user_id: int, show_id: str):
         """Add a show to user's FillASeat blacklist"""

@@ -11,3 +11,5 @@ SUPABASE_MIGRATION_GUIDE.md
 config.py
 .env
 Procfile
+
+*_cookies.json

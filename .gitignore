@@ -28,3 +28,5 @@ env.bak/
 venv.bak/
 .DS_Store
 *.log 
+# Saved login sessions
+*_cookies.json
