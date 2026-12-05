@@ -3,8 +3,8 @@
 import unittest
 
 from scraper_common import (
-    POLL_MAX_SECONDS, POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, ReturningShowFilter, ShowCountGuard,
-    is_valid_show_id, next_poll_seconds, pick_shows_to_alert,
+    POLL_MAX_SECONDS, POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, ShowCountGuard,
+    is_valid_show_id, next_poll_seconds,
 )
 
 
@@ -38,20 +38,6 @@ class ShowCountGuardTests(unittest.TestCase):
         accept, alert = guard.check(1, 10)
         self.assertFalse(accept)
         self.assertIsNotNone(alert)  # a new run of bad cycles alerts again
-
-
-class PickShowsToAlertTests(unittest.TestCase):
-    def pick(self, scraped, current, known):
-        return pick_shows_to_alert(scraped, current, known, ReturningShowFilter("t"))
-
-    def test_never_seen_show_is_alerted(self):
-        self.assertEqual(self.pick({"1", "2"}, {"1"}, {"1"}), {"2"})
-
-    def test_known_show_is_not_reannounced_when_table_was_empty(self):
-        self.assertEqual(self.pick({"1", "2"}, set(), {"1", "2"}), set())
-
-    def test_show_already_listed_is_not_alerted(self):
-        self.assertEqual(self.pick({"1"}, {"1"}, set()), set())
 
 
 class LoginBackoffTests(unittest.TestCase):
@@ -105,23 +91,6 @@ class ShowIdTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ReturningShowFilterTests(unittest.TestCase):
-    def test_brand_new_show_is_alerted(self):
-        f = ReturningShowFilter("t")
-        self.assertEqual(f.shows_to_alert({"a"}, {"a", "b"}, now=0), {"b"})
-
-    def test_show_back_within_cooldown_is_not_alerted(self):
-        f = ReturningShowFilter("t", cooldown_seconds=3600)
-        f.shows_to_alert({"a", "b"}, {"a"}, now=0)
-        self.assertEqual(f.shows_to_alert({"a"}, {"a", "b"}, now=600), set())
-
-    def test_show_back_after_cooldown_is_alerted(self):
-        f = ReturningShowFilter("t", cooldown_seconds=3600)
-        f.shows_to_alert({"a", "b"}, {"a"}, now=0)
-        f.shows_to_alert({"a"}, {"a"}, now=4000)  # pruned here
-        self.assertEqual(f.shows_to_alert({"a"}, {"a", "b"}, now=4100), {"b"})
 
 
 class PollIntervalTests(unittest.TestCase):

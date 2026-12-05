@@ -13,9 +13,11 @@ import random
 import html
 from supabase_client import SupabaseDB
 from scraper_common import (
-	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, ReturningShowFilter, ShowCountGuard, cookie_path,
-	is_valid_show_id, load_cookies, next_poll_seconds, page_headers, pick_shows_to_alert, save_cookies, xhr_headers,
+	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, cookie_path, is_valid_show_id, load_cookies,
+	next_poll_seconds, page_headers, save_cookies, xhr_headers,
 )
+from show_tracker import ShowTracker
+from alerts import deliver_alerts
 
 # environment variables
 HOUSESEATS_EMAIL = os.environ.get('HOUSESEATS_EMAIL')
@@ -42,7 +44,7 @@ def send_pushover_notification(message, title=None, url=None, image_url=None):
     
     if not user_key or not api_token:
         # Silently return if keys aren't set to avoid log spam
-        return
+        return False
 
     data = {
         "token": api_token,
@@ -77,8 +79,10 @@ def send_pushover_notification(message, title=None, url=None, image_url=None):
         )
         response.raise_for_status()
         logger.info(f"Pushover notification sent: {title}")
+        return True
     except Exception as e:
         logger.error(f"Failed to send Pushover notification: {e}")
+        return False
 
 # Initialize Discord bot with necessary intents and application commands
 intents = discord.Intents.default()
@@ -94,46 +98,24 @@ logger.info("Connecting to Supabase database...")
 db = SupabaseDB()
 logger.info("Supabase database connection established")
 
-def get_existing_shows():
-	logger.info("Retrieving existing shows from database...")
-	existing = db.get_houseseats_existing_shows()
-	logger.info(f"Retrieved {len(existing)} existing shows")
-	return existing
-
-def replace_current_houseseats_shows(shows):
-	logger.info(f"Updating current HouseSeats shows in database ({len(shows)} listed)")
-	db.replace_houseseats_current_shows(shows)
-
-def add_to_houseseats_all_shows(shows):
-	logger.info(f"Adding {len(shows)} shows to HouseSeats all shows history")
-	db.add_to_houseseats_all_shows(shows)
-	logger.info("Shows added to history successfully")
+tracker = ShowTracker(db, "houseseats", "HouseSeats")
 
 async def send_discord_message(message_text=None, embeds=None):
+	"""Post to the bot's channel. Returns True if it was sent."""
 	try:
 		channel = await bot.fetch_channel(DISCORD_CHANNEL_ID)
 		if channel is None:
 			logger.error(f"Channel with ID {DISCORD_CHANNEL_ID} not found.")
-			return
+			return False
 		if embeds:
 			await channel.send(content=message_text, embeds=embeds)
 		else:
 			await channel.send(content=message_text)
 		logger.info("Discord message sent successfully!")
+		return True
 	except Exception as e:
 		logger.error(f"Failed to send Discord message. Error: {e}")
-
-async def send_user_dm(user: discord.User, embed: discord.Embed, view: View = None):
-	try:
-		if view:
-			await user.send(embed=embed, view=view)
-		else:
-			await user.send(embed=embed)
-		logger.info(f"Sent DM to user {user.id}")
-	except discord.Forbidden:
-		logger.warning(f"Cannot send DM to user {user.id}. They might have DMs disabled.")
-	except Exception as e:
-		logger.error(f"Error sending DM to user {user.id}: {e}")
+		return False
 
 class HouseSeatsAuthError(Exception):
 	pass
@@ -156,8 +138,6 @@ HOUSESEATS_COOKIES_PATH = cookie_path("houseseats_cookies.json")
 # One session for the life of the process, so the bot logs in only when the
 # site has dropped the session instead of on every cycle.
 session = None
-show_count_guard = ShowCountGuard("HouseSeats")
-returning_show_filter = ReturningShowFilter("HouseSeats")
 login_backoff = LoginBackoff("HouseSeats")
 failure_alerts = FailureAlerts("HouseSeats")
 
@@ -283,72 +263,59 @@ def fetch_shows_logging_in_if_needed(session):
 	save_cookies(session, HOUSESEATS_COOKIES_PATH)
 	return shows
 
-def post_to_channel(message):
-	"""Send a message from the worker thread to the Discord channel."""
-	if message:
-		asyncio.run_coroutine_threadsafe(send_discord_message(message_text=message), bot.loop)
+def scrape_houseseats():
+	"""One scrape cycle. Blocking (HTTP and database calls), so it runs in a
+	worker thread. Returns (pending_alerts, warning): the alerts still to be
+	delivered, and the show-count guard's warning if the scrape looked
+	incomplete. Raises on failure."""
+	shows = fetch_shows_logging_in_if_needed(get_session())
+	logger.info(f"Found {len(shows)} shows on HouseSeats page")
 
-def scrape_and_process():
-	logger.info("Starting HouseSeats scrape and process cycle")
+	scraped_shows_dict = {}
+	for show_id, show_name in shows:
+		show_name = html.unescape(show_name.strip())
+		if not is_valid_show_id(show_id):
+			logger.warning(f"Skipping HouseSeats row with unexpected ID {show_id!r}")
+			continue
+		if show_name and 'See All Dates' not in show_name:
+			scraped_shows_dict[show_id] = {
+				'name': show_name,
+				'url': f"{HOUSESEATS_SHOW_URL}?showid={show_id}",
+				'image_url': f"{HOUSESEATS_IMG_URL}{show_id}.jpg",
+			}
+	logger.info(f"Processed {len(scraped_shows_dict)} valid HouseSeats shows")
 
+	warning = tracker.record_scrape(scraped_shows_dict)
+	return tracker.pending_alerts(), warning
+
+async def run_houseseats_cycle():
+	"""Scrape, record, then deliver any pending alerts and mark them sent."""
 	try:
-		shows = fetch_shows_logging_in_if_needed(get_session())
-		logger.info(f"Found {len(shows)} shows on HouseSeats page")
-		
-		# Create dictionary for scraped shows
-		scraped_shows_dict = {}
-		for show_id, show_name in shows:
-			show_name = html.unescape(show_name.strip())
-			if not is_valid_show_id(show_id):
-				logger.warning(f"Skipping HouseSeats row with unexpected ID {show_id!r}")
-				continue
-			if show_name and 'See All Dates' not in show_name:
-				show_url = f"{HOUSESEATS_SHOW_URL}?showid={show_id}"
-				image_url = f"{HOUSESEATS_IMG_URL}{show_id}.jpg"
-				
-				scraped_shows_dict[show_id] = {
-					'name': show_name,
-					'url': show_url,
-					'image_url': image_url
-				}
-
-		logger.info(f"Processed {len(scraped_shows_dict)} valid HouseSeats shows")
-
-		# Raises on a database error, so a failed read never looks like "no shows"
-		existing_shows = get_existing_shows()
-
-		# Don't let an empty or partial scrape replace the stored shows
-		accept, alert = show_count_guard.check(len(scraped_shows_dict), len(existing_shows))
-		if not accept:
-			post_to_channel(alert)
-			return
-
-		# Decide what's new before the history is updated
-		known_ids = db.get_houseseats_known_ids(scraped_shows_dict.keys())
-		new_show_ids = pick_shows_to_alert(scraped_shows_dict.keys(), existing_shows.keys(), known_ids, returning_show_filter)
-		new_shows = {show_id: scraped_shows_dict[show_id] for show_id in new_show_ids}
-		logger.info(f"Found {len(new_shows)} new shows out of {len(scraped_shows_dict)} total shows")
-
-		add_to_houseseats_all_shows(scraped_shows_dict)
-		replace_current_houseseats_shows(scraped_shows_dict)
-		logger.info("Database updated successfully")
-		post_to_channel(failure_alerts.success())
-
-		# Notify users via DMs if there are new shows
-		if new_shows:
-			logger.info("New shows found! Starting user notifications...")
-			asyncio.run_coroutine_threadsafe(
-				notify_users_about_new_shows(new_shows),
-				bot.loop
-			)
-		else:
-			logger.info("No new shows found in this cycle")
-
+		pending, warning = await asyncio.to_thread(scrape_houseseats)
 	except Exception as e:
 		logger.error(f"An error occurred in HouseSeats scraping: {e}", exc_info=True)
-		post_to_channel(failure_alerts.failure(e))
-	finally:
-		logger.info("HouseSeats scrape and process cycle completed")
+		message = failure_alerts.failure(e)
+		if message:
+			await send_discord_message(message_text=message)
+		return
+
+	if warning:
+		# The show-count guard ignored this scrape's absences; it alerts on its own
+		await send_discord_message(message_text=warning)
+	else:
+		recovered = failure_alerts.success()
+		if recovered:
+			await send_discord_message(message_text=recovered)
+
+	if not pending:
+		logger.info("No new shows found in this cycle")
+		return
+	delivered = await notify_users_about_new_shows(pending)
+	try:
+		await asyncio.to_thread(tracker.mark_alerted, delivered)
+	except Exception as e:
+		# The alerts stay pending and go out again next cycle
+		logger.error(f"Failed to mark HouseSeats alerts as sent: {e}", exc_info=True)
 
 # Modify the BlacklistButton class to include show_name
 class BlacklistButton(Button):
@@ -388,84 +355,21 @@ class BlacklistButton(Button):
 		except Exception as e:
 			logger.error(f"Error in BlacklistButton callback: {e}")
 
-active_views = []
+def make_blacklist_view(show_id, show_name, user_id):
+	view = View(timeout=3600)  # 1 hour timeout
+	view.add_item(BlacklistButton(show_id, show_name, user_id))
+	return view
 
 async def notify_users_about_new_shows(new_shows):
-	logger.info(f"Notifying users about {len(new_shows)} new HouseSeats shows")
-
-	# Send public notification to the main channel
-	for show_id, show_info in new_shows.items():
-		embed = discord.Embed(
-			title=f"{show_info['name']} (Show ID: {show_id})",
-			url=show_info['url'],
-			color=discord.Color.red()
-		)
-		if show_info['image_url']:
-			embed.set_image(url=show_info['image_url'])
-		
-		await send_discord_message(embeds=[embed])
-
-		# Send Pushover notification
-		await asyncio.to_thread(
-			send_pushover_notification,
-			message=f"{show_info['name']}",
-			title="🎟️ House Seats Alert",
-			url=show_info['url'],
-			image_url=show_info.get('image_url')
-		)
-
-		logger.info(f"Posted HouseSeats show to channel: {show_info['name']}")
-		# Add a short delay to respect rate limits
-		await asyncio.sleep(1)
-
-	# Continue with existing DM notification logic...
-	logger.info("Gathering users for DM notifications...")
-	users_to_notify = set()
-	for guild in bot.guilds:
-		async for member in guild.fetch_members(limit=None):
-			if not member.bot:
-				users_to_notify.add(member)
-
-	logger.info(f"Found {len(users_to_notify)} users to potentially notify")
-
-	# Fetch blacklists
-	user_blacklists = await asyncio.to_thread(db.get_houseseats_user_blacklists_for_shows, list(new_shows.keys()))
-	logger.info(f"Retrieved blacklists for {len(user_blacklists)} users")
-
-	# Iterate over users and send DMs excluding blacklisted shows
-	for user in users_to_notify:
-		blacklisted_show_ids = user_blacklists.get(user.id, set())
-		shows_to_notify = {show_id: info for show_id, info in new_shows.items() if show_id not in blacklisted_show_ids}
-		if shows_to_notify:
-			for show_id, show_info in shows_to_notify.items():
-				embed = discord.Embed(
-					title=f"{show_info['name']} (Show ID: {show_id})",
-					url=show_info['url']
-				)
-				if show_info['image_url']:
-					embed.set_image(url=show_info['image_url'])
-				
-				# Create a view with the blacklist button
-				view = View(timeout=3600)  # 1 hour timeout
-				blacklist_button = BlacklistButton(show_id, show_info['name'], user.id)  # Pass show_name
-				view.add_item(blacklist_button)
-
-				# Keep a reference to the view
-				active_views.append(view)
-				
-				# Optionally, remove the view from active_views after timeout
-				async def remove_view_after_timeout(view):
-					await asyncio.sleep(view.timeout)
-					if view in active_views:
-						active_views.remove(view)
-				
-				asyncio.create_task(remove_view_after_timeout(view))
-
-				# Send the message with the view
-				await send_user_dm(user, embed, view)
-				await asyncio.sleep(1)
-
-	logger.info("Completed HouseSeats show notifications to all users")
+	"""Alert the channel, Pushover and users. Returns the IDs delivered."""
+	return await deliver_alerts(
+		bot, "House Seats", new_shows,
+		send_channel=send_discord_message,
+		send_pushover=send_pushover_notification,
+		pushover_title=lambda info: "🔁 House Seats: show is back" if info.get("reason") == "back" else "🎟️ House Seats Alert",
+		blacklists_for=db.get_houseseats_user_blacklists_for_shows,
+		make_view=make_blacklist_view,
+	)
 
 @tasks.loop(seconds=POLL_MIN_SECONDS)
 async def scraping_task():
@@ -479,7 +383,7 @@ async def scraping_task():
 	# Check if current time is between 6 AM and 5 PM PST
 	if 6 <= current_time.hour < 17:
 		logger.info("Within operating hours (6 AM - 5 PM PST), proceeding with scraping")
-		await asyncio.to_thread(scrape_and_process)
+		await run_houseseats_cycle()
 	else:
 		logger.info(f"Outside operating hours (current: {current_time.hour}:00 PST), skipping scrape")
 	
@@ -539,8 +443,8 @@ async def blacklist_add(ctx, show_id: str = discord.Option(description="Show ID 
 async def blacklist_remove(ctx, show_id: str = discord.Option(description="Show ID to remove from blacklist")):
 	user_id = ctx.author.id
 	try:
-		# Fetch the show name from the database
-		show_name = db.get_houseseats_current_shows_name(show_id)
+		# Look in the full history, so shows that are no longer listed can be removed too
+		show_name = db.get_houseseats_all_shows_name(show_id)
 		if show_name:
 			db.remove_houseseats_user_blacklist(user_id, show_id)
 			await ctx.respond(f"**`{show_name}`** has been removed from your blacklist.", ephemeral=True)

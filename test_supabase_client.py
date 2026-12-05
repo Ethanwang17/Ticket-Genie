@@ -1,4 +1,4 @@
-"""Tests for the scrape-cycle methods of SupabaseDB, using a fake supabase
+"""Tests for the show-tracking methods of SupabaseDB, using a fake supabase
 module that records queries instead of contacting a database."""
 
 import importlib
@@ -56,43 +56,42 @@ def load_client_module():
     return db
 
 
-SHOWS = {"1": {"name": "A", "url": "u", "image_url": "i"}, "2": {"name": "B", "url": "u", "image_url": "i"}}
-
-
-class ScrapeCycleMethodsTests(unittest.TestCase):
+class ShowTrackingMethodsTests(unittest.TestCase):
     def setUp(self):
         self.db = load_client_module()
         self.client = self.db.client
 
-    def test_replace_upserts_before_deleting_unlisted_rows(self):
-        self.db.replace_houseseats_current_shows(SHOWS)
-        self.assertEqual(self.client.executed, [
-            ("houseseats_current_shows", ["upsert"]),
-            ("houseseats_current_shows", ["delete", "not.in_"]),
-        ])
+    def test_listed_shows_reads_history_filtered_by_status(self):
+        self.client.data["houseseats_all_shows"] = [{"id": "1", "status": "listed"}]
+        self.assertEqual(set(self.db.get_listed_shows("houseseats")), {"1"})
+        self.assertEqual(self.client.executed, [("houseseats_all_shows", ["select", "eq"])])
 
-    def test_failed_upsert_deletes_nothing_and_raises(self):
-        self.client.fail_on = {"upsert"}
-        with self.assertRaises(RuntimeError):
-            self.db.replace_fillaseat_current_shows(SHOWS)
-        self.assertEqual([ops for _, ops in self.client.executed], [["upsert"]])
+    def test_save_is_one_upsert_and_skips_empty(self):
+        self.db.save_shows("fillaseat", [])
+        self.assertEqual(self.client.executed, [])
+        self.db.save_shows("fillaseat", [{"id": "1"}])
+        self.assertEqual(self.client.executed, [("fillaseat_all_shows", ["upsert"])])
 
-    def test_replace_refuses_an_empty_list(self):
-        with self.assertRaises(ValueError):
-            self.db.replace_houseseats_current_shows({})
+    def test_get_shows_with_no_ids_skips_the_query(self):
+        self.assertEqual(self.db.get_shows("houseseats", []), {})
         self.assertEqual(self.client.executed, [])
 
-    def test_read_failure_raises_instead_of_returning_empty(self):
-        self.client.fail_on = {"select"}
-        with self.assertRaises(RuntimeError):
-            self.db.get_houseseats_existing_shows()
-        with self.assertRaises(RuntimeError):
-            self.db.get_fillaseat_known_ids(["1"])
+    def test_mark_alerted_updates_only_given_ids(self):
+        self.db.mark_alerted("houseseats", ["1", "2"], "2026-12-04T00:00:00+00:00")
+        self.assertEqual(self.client.executed, [("houseseats_all_shows", ["update", "in_"])])
 
-    def test_known_ids_reads_history(self):
-        self.client.data["houseseats_all_shows"] = [{"id": "1"}]
-        self.assertEqual(self.db.get_houseseats_known_ids(["1", "2"]), {"1"})
-        self.assertEqual(self.db.get_houseseats_known_ids([]), set())
+    def test_tracking_reads_raise_instead_of_returning_empty(self):
+        self.client.fail_on = {"select"}
+        for call in (lambda: self.db.get_listed_shows("houseseats"),
+                     lambda: self.db.get_shows("fillaseat", ["1"]),
+                     lambda: self.db.get_pending_alerts("houseseats")):
+            with self.assertRaises(RuntimeError):
+                call()
+
+    def test_current_shows_command_reads_listed_history(self):
+        self.client.data["fillaseat_all_shows"] = [{"id": "1", "name": "A"}]
+        self.assertEqual(self.db.get_fillaseat_current_shows(), [{"id": "1", "name": "A"}])
+        self.assertEqual(self.client.executed, [("fillaseat_all_shows", ["select", "eq", "order"])])
 
 
 if __name__ == "__main__":

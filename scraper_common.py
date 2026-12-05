@@ -1,6 +1,5 @@
 """Helpers shared by both scrapers: request headers, cookie storage, the poll
-interval, the guard that stops a bad scrape from wiping the stored show list,
-deciding which shows to alert, login backoff and failure alerts."""
+interval, the show-count guard, ID validation, login backoff and failure alerts."""
 
 import json
 import logging
@@ -77,14 +76,14 @@ def save_cookies(session, path):
 
 
 class ShowCountGuard:
-	"""Decides whether a scrape is trustworthy enough to replace the stored shows.
+	"""Decides whether a scrape is complete enough to trust its absences.
 
 	A failed login or a changed page can return no shows, or only some of them,
-	without raising an error. Storing that result and then storing the next good
-	scrape would make every show look new and DM everyone about all of them.
+	without raising an error. Treating the missing shows as gone would make them
+	alert as "back" once the page is fixed.
 
-	- An empty scrape is never stored while shows are stored.
-	- A scrape with fewer than min_ratio of the stored count is held back until
+	- An empty scrape's absences are never trusted while shows are listed.
+	- A scrape with fewer than min_ratio of the listed count is held back until
 	  it repeats for confirm_cycles cycles in a row, then accepted as real.
 	"""
 
@@ -122,7 +121,7 @@ class ShowCountGuard:
 		logger.warning(f"{self.site}: {reason}; not updating stored shows (cycle {self.suspicious_cycles})")
 		if self.suspicious_cycles == 1:
 			return False, (
-				f"⚠️ {self.site}: {reason}. Stored shows were left unchanged and no alerts were sent. "
+				f"⚠️ {self.site}: {reason}. Shows missing from this scrape were not marked as gone. "
 				"This usually means the login failed or the page changed."
 			)
 		return False, None
@@ -136,70 +135,6 @@ POLL_MAX_SECONDS = 180
 
 def next_poll_seconds():
 	return random.uniform(POLL_MIN_SECONDS, POLL_MAX_SECONDS)
-
-
-class ReturningShowFilter:
-	"""Decides which newly listed shows are worth an alert.
-
-	A show that drops off the list and comes back within cooldown_seconds is
-	treated as a blip (a page glitch or seats briefly held) and not alerted
-	again. One that comes back after longer than that is alerted, since seats
-	coming back after a while is worth knowing about.
-
-	The record of removed shows lives in memory, so a restart forgets it and a
-	show that returns soon after a restart is alerted as usual.
-	"""
-
-	def __init__(self, site, cooldown_seconds=6 * 3600):
-		self.site = site
-		self.cooldown_seconds = cooldown_seconds
-		self.removed_at = {}
-
-	def shows_to_alert(self, previous_ids, current_ids, now=None):
-		now = time.time() if now is None else now
-		previous_ids, current_ids = set(previous_ids), set(current_ids)
-
-		for show_id in previous_ids - current_ids:
-			self.removed_at[show_id] = now
-
-		alert_ids = set()
-		for show_id in current_ids - previous_ids:
-			removed = self.removed_at.pop(show_id, None)
-			if removed is not None and now - removed < self.cooldown_seconds:
-				minutes = int((now - removed) // 60)
-				logger.info(f"{self.site}: show {show_id} came back after {minutes} min; not alerting again")
-			else:
-				alert_ids.add(show_id)
-
-		# Forget removals older than the cooldown; they would be alerted anyway
-		self.removed_at = {
-			show_id: removed for show_id, removed in self.removed_at.items()
-			if now - removed < self.cooldown_seconds
-		}
-		return alert_ids
-
-
-def pick_shows_to_alert(scraped_ids, current_ids, known_ids, returning_filter):
-	"""Return the IDs from this scrape that deserve an alert.
-
-	- Brand new: never seen before (not in the all-shows history). Always alerted.
-	- Returning: seen before, missing from the current list, now back. Alerted
-	  only if returning_filter says it was gone long enough.
-	- If the current-shows table is empty (first run or a cleared table), shows
-	  we have seen before are not re-announced, which would be a flood.
-	"""
-	scraped_ids, current_ids, known_ids = set(scraped_ids), set(current_ids), set(known_ids)
-	brand_new = scraped_ids - known_ids - current_ids
-	# Always run the filter so its record of removed shows stays up to date
-	returning = returning_filter.shows_to_alert(current_ids, scraped_ids) & known_ids
-	if not current_ids:
-		if returning:
-			logger.warning(
-				f"{returning_filter.site}: current shows table was empty; not re-announcing "
-				f"{len(returning)} shows already in the history"
-			)
-		returning = set()
-	return brand_new | returning
 
 
 class LoginBackoff:

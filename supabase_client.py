@@ -36,70 +36,45 @@ class SupabaseDB:
         pass
     
     # ------------------------------------------------------------------
-    # Scrape-cycle operations. Unlike the slash-command helpers below, these
-    # raise on any database error: the scrape cycle must stop rather than
-    # mistake a failed read for "no shows stored" and alert on every show.
+    # Show tracking (see migrations/001_show_tracking.sql). Unlike the
+    # slash-command helpers below, these raise on any database error: the
+    # scrape cycle must stop rather than mistake a failed read for "no shows".
+    # Each takes the site name: 'houseseats' or 'fillaseat'.
     # ------------------------------------------------------------------
-    @staticmethod
-    def _rows(shows: Dict[str, Dict]) -> List[Dict]:
-        return [
-            {'id': show_id, 'name': info['name'], 'url': info['url'], 'image_url': info['image_url']}
-            for show_id, info in shows.items()
-        ]
+    TRACKING_COLUMNS = 'id, name, url, image_url, status, last_seen_at, missing_scans, missing_since, alert_pending, last_alerted_at'
 
-    def _get_current_shows(self, site: str) -> Dict[str, Dict]:
-        response = self.client.table(f'{site}_current_shows').select('*').execute()
-        return {row['id']: {'name': row['name'], 'url': row['url'], 'image_url': row['image_url']}
-                for row in response.data}
+    def get_listed_shows(self, site: str) -> Dict[str, Dict]:
+        """Every show currently marked as listed, keyed by ID."""
+        response = (self.client.table(f'{site}_all_shows')
+                    .select(self.TRACKING_COLUMNS).eq('status', 'listed').execute())
+        return {row['id']: row for row in response.data}
 
-    def _get_known_ids(self, site: str, show_ids) -> set:
-        """IDs from show_ids that are already in the all-shows history."""
+    def get_shows(self, site: str, show_ids) -> Dict[str, Dict]:
+        """The stored rows for these IDs, keyed by ID. Unknown IDs are absent."""
         show_ids = list(show_ids)
         if not show_ids:
-            return set()
-        response = self.client.table(f'{site}_all_shows').select('id').in_('id', show_ids).execute()
-        return {row['id'] for row in response.data}
+            return {}
+        response = (self.client.table(f'{site}_all_shows')
+                    .select(self.TRACKING_COLUMNS).in_('id', show_ids).execute())
+        return {row['id']: row for row in response.data}
 
-    def _add_to_all_shows(self, site: str, shows: Dict[str, Dict]):
-        if shows:
-            self.client.table(f'{site}_all_shows').upsert(self._rows(shows), on_conflict='id').execute()
-            logger.info(f"Upserted {len(shows)} {site} all shows")
+    def save_shows(self, site: str, rows: List[Dict]):
+        """Insert or update show rows in one statement. first_seen_date is never
+        sent, so it is set on insert and left alone on update."""
+        if rows:
+            self.client.table(f'{site}_all_shows').upsert(rows, on_conflict='id').execute()
 
-    def _replace_current_shows(self, site: str, shows: Dict[str, Dict]):
-        """Make the current-shows table match shows.
+    def get_pending_alerts(self, site: str) -> List[Dict]:
+        response = (self.client.table(f'{site}_all_shows')
+                    .select(self.TRACKING_COLUMNS).eq('alert_pending', True).execute())
+        return response.data
 
-        Upserts first, then deletes only the rows that are no longer listed, so a
-        failure part-way never leaves the table empty."""
-        if not shows:
-            raise ValueError("Refusing to replace current shows with an empty list")
-        table = f'{site}_current_shows'
-        self.client.table(table).upsert(self._rows(shows), on_conflict='id').execute()
-        self.client.table(table).delete().not_.in_('id', list(shows.keys())).execute()
-        logger.info(f"Replaced {site} current shows ({len(shows)} listed)")
-
-    def get_houseseats_existing_shows(self) -> Dict[str, Dict]:
-        return self._get_current_shows('houseseats')
-
-    def get_houseseats_known_ids(self, show_ids) -> set:
-        return self._get_known_ids('houseseats', show_ids)
-
-    def add_to_houseseats_all_shows(self, shows: Dict[str, Dict]):
-        self._add_to_all_shows('houseseats', shows)
-
-    def replace_houseseats_current_shows(self, shows: Dict[str, Dict]):
-        self._replace_current_shows('houseseats', shows)
-
-    def get_fillaseat_existing_shows(self) -> Dict[str, Dict]:
-        return self._get_current_shows('fillaseat')
-
-    def get_fillaseat_known_ids(self, show_ids) -> set:
-        return self._get_known_ids('fillaseat', show_ids)
-
-    def add_to_fillaseat_all_shows(self, shows: Dict[str, Dict]):
-        self._add_to_all_shows('fillaseat', shows)
-
-    def replace_fillaseat_current_shows(self, shows: Dict[str, Dict]):
-        self._replace_current_shows('fillaseat', shows)
+    def mark_alerted(self, site: str, show_ids, alerted_at: str):
+        show_ids = list(show_ids)
+        if show_ids:
+            (self.client.table(f'{site}_all_shows')
+             .update({'alert_pending': False, 'last_alerted_at': alerted_at})
+             .in_('id', show_ids).execute())
 
     # ------------------------------------------------------------------
     # Slash-command helpers: these log errors and return empty results.
@@ -160,7 +135,7 @@ class SupabaseDB:
     def get_houseseats_current_shows_name(self, show_id: str) -> Optional[str]:
         """Get show name by ID from HouseSeats current shows"""
         try:
-            response = self.client.table('houseseats_current_shows').select('name').eq('id', show_id).execute()
+            response = self.client.table('houseseats_all_shows').select('name').eq('id', show_id).eq('status', 'listed').execute()
             if response.data:
                 return response.data[0]['name']
             return None
@@ -190,7 +165,7 @@ class SupabaseDB:
     def get_houseseats_current_shows(self) -> List[Dict]:
         """Get all HouseSeats current shows"""
         try:
-            response = self.client.table('houseseats_current_shows').select('*').order('name').execute()
+            response = self.client.table('houseseats_all_shows').select('id, name, url, image_url').eq('status', 'listed').order('name').execute()
             return response.data
         except Exception as e:
             logger.error(f"Error fetching HouseSeats current shows: {e}")
@@ -261,7 +236,7 @@ class SupabaseDB:
     def get_fillaseat_current_shows_name(self, show_id: str) -> Optional[str]:
         """Get show name by ID from FillASeat current shows"""
         try:
-            response = self.client.table('fillaseat_current_shows').select('name').eq('id', show_id).execute()
+            response = self.client.table('fillaseat_all_shows').select('name').eq('id', show_id).eq('status', 'listed').execute()
             if response.data:
                 return response.data[0]['name']
             return None
@@ -291,7 +266,7 @@ class SupabaseDB:
     def get_fillaseat_current_shows(self) -> List[Dict]:
         """Get all FillASeat current shows"""
         try:
-            response = self.client.table('fillaseat_current_shows').select('*').order('name').execute()
+            response = self.client.table('fillaseat_all_shows').select('id, name, url, image_url').eq('status', 'listed').order('name').execute()
             return response.data
         except Exception as e:
             logger.error(f"Error fetching FillASeat current shows: {e}")

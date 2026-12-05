@@ -13,9 +13,11 @@ import logging
 import asyncio
 from supabase_client import SupabaseDB
 from scraper_common import (
-	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, ReturningShowFilter, ShowCountGuard, cookie_path,
-	is_valid_show_id, load_cookies, next_poll_seconds, page_headers, pick_shows_to_alert, save_cookies, xhr_headers,
+	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, cookie_path, is_valid_show_id, load_cookies,
+	next_poll_seconds, page_headers, save_cookies, xhr_headers,
 )
+from show_tracker import ShowTracker
+from alerts import deliver_alerts
 
 logging.basicConfig(
 	level=logging.INFO,
@@ -64,8 +66,6 @@ def save_session_cookies(session, path=COOKIES_PATH):
 # Load cookies if they exist
 load_session_cookies(session)
 
-show_count_guard = ShowCountGuard("FillASeat")
-returning_show_filter = ReturningShowFilter("FillASeat")
 login_backoff = LoginBackoff("FillASeat")
 failure_alerts = FailureAlerts("FillASeat")
 
@@ -79,7 +79,7 @@ def send_pushover_notification(message, title=None, url=None, image_url=None):
     
     if not user_key or not api_token:
         # Silently return if keys aren't set to avoid log spam
-        return
+        return False
 
     data = {
         "token": api_token,
@@ -114,8 +114,10 @@ def send_pushover_notification(message, title=None, url=None, image_url=None):
         )
         response.raise_for_status()
         logger.info(f"Pushover notification sent: {title}")
+        return True
     except Exception as e:
         logger.error(f"Failed to send Pushover notification: {e}")
+        return False
 
 # Initialize Discord bot
 intents = discord.Intents.default()
@@ -126,6 +128,7 @@ bot = discord.Bot(intents=intents)
 # Initialize Supabase DB
 logger.info("Connecting to Supabase database...")
 db = SupabaseDB()
+tracker = ShowTracker(db, "fillaseat", "FillASeat")
 logger.info("Supabase database connection established")
 
 def get_sessid(session, headers):
@@ -241,35 +244,22 @@ def fetch_events(session, headers):
 	
 	return events
 
-def replace_current_fillaseat_shows(shows):
-	logger.info(f"Updating current FillASeat shows in database ({len(shows)} listed)")
-	db.replace_fillaseat_current_shows(shows)
-
 async def send_discord_message(message_text=None, embeds=None):
+	"""Post to the bot's channel. Returns True if it was sent."""
 	try:
 		channel = await bot.fetch_channel(DISCORD_CHANNEL_ID)
 		if channel is None:
 			logger.error(f"Channel with ID {DISCORD_CHANNEL_ID} not found.")
-			return
+			return False
 		if embeds:
 			await channel.send(content=message_text, embeds=embeds)
 		else:
 			await channel.send(content=message_text)
 		logger.info("Discord message sent successfully!")
+		return True
 	except Exception as e:
 		logger.error(f"Failed to send Discord message. Error: {e}")
-
-async def send_user_dm(user: discord.User, embed: discord.Embed, view: View = None):
-	try:
-		if view:
-			await user.send(embed=embed, view=view)
-		else:
-			await user.send(embed=embed)
-		logger.info(f"Sent DM to user {user.id}")
-	except discord.Forbidden:
-		logger.warning(f"Cannot send DM to user {user.id}. They might have DMs disabled.")
-	except Exception as e:
-		logger.error(f"Error sending DM to user {user.id}: {e}")
+		return False
 
 class BlacklistButton(Button):
 	def __init__(self, show_id: str, show_name: str, user_id: int):
@@ -303,85 +293,26 @@ class BlacklistButton(Button):
 		except Exception as e:
 			logger.error(f"Error in BlacklistButton callback: {e}")
 
-def add_to_fillaseat_all_shows(shows):
-	logger.info(f"Adding {len(shows)} shows to FillASeat all shows history")
-	db.add_to_fillaseat_all_shows(shows)
-	logger.info("Shows added to history successfully")
+def make_blacklist_view(show_id, show_name, user_id):
+	view = View(timeout=3600)
+	view.add_item(BlacklistButton(show_id, show_name, user_id))
+	return view
 
-def get_existing_shows():
-	return db.get_fillaseat_existing_shows()
+def image_is_available(url):
+	"""FillASeat images can appear a little after the event; skip missing ones."""
+	return session.head(url, timeout=5).status_code == 200
 
 async def notify_users_about_new_shows(new_shows):
-	if not new_shows:
-		logger.info("No new FillASeat shows to notify about")
-		return
-
-	logger.info(f"Notifying users about {len(new_shows)} new FillASeat shows")
-	# Send notifications to the channel
-	for show_id, show_info in new_shows.items():
-		embed = discord.Embed(
-			title=f"{show_info['name']} (Show ID: {show_id})",
-			url=show_info['url'],
-			color=discord.Color.red()
-		)
-		if show_info['image_url']:
-			# Validate image URL before setting
-			try:
-				image_response = await asyncio.to_thread(session.head, show_info['image_url'], timeout=5)
-				if image_response.status_code == 200:
-					embed.set_image(url=show_info['image_url'])
-				else:
-					logger.warning(f"Image not available for show {show_id}: {image_response.status_code}")
-			except Exception as e:
-				logger.error(f"Error checking image for show {show_id}: {e}")
-		
-		await send_discord_message(embeds=[embed])
-
-		# Send Pushover notification
-		await asyncio.to_thread(
-			send_pushover_notification,
-			message=f"{show_info['name']}",
-			title="🎟️ Fill A Seat Alert",
-			url=show_info['url'],
-			image_url=show_info.get('image_url')
-		)
-
-		logger.info(f"Posted FillASeat show to channel: {show_info['name']}")
-		await asyncio.sleep(1)
-
-	# Get users to notify
-	logger.info("Gathering users for DM notifications...")
-	users_to_notify = set()
-	for guild in bot.guilds:
-		async for member in guild.fetch_members(limit=None):
-			if not member.bot:
-				users_to_notify.add(member)
-
-	# Get blacklists and send DMs
-	logger.info(f"Found {len(users_to_notify)} users to potentially notify")
-	user_blacklists = await asyncio.to_thread(db.get_fillaseat_user_blacklists_for_shows, list(new_shows.keys()))
-	logger.info(f"Retrieved blacklists for {len(user_blacklists)} users")
-
-	for user in users_to_notify:
-		blacklisted_show_ids = user_blacklists.get(user.id, set())
-		shows_to_notify = {show_id: info for show_id, info in new_shows.items() 
-						  if show_id not in blacklisted_show_ids}
-		
-		for show_id, show_info in shows_to_notify.items():
-			embed = discord.Embed(
-				title=f"{show_info['name']} (Show ID: {show_id})",
-				url=show_info['url']
-			)
-			if show_info['image_url']:
-				embed.set_image(url=show_info['image_url'])
-			
-			view = View(timeout=3600)
-			view.add_item(BlacklistButton(show_id, show_info['name'], user.id))
-			
-			await send_user_dm(user, embed, view)
-			await asyncio.sleep(1)
-
-	logger.info("Completed FillASeat show notifications to all users")
+	"""Alert the channel, Pushover and users. Returns the IDs delivered."""
+	return await deliver_alerts(
+		bot, "FillASeat", new_shows,
+		send_channel=send_discord_message,
+		send_pushover=send_pushover_notification,
+		pushover_title=lambda info: "🔁 Fill A Seat: show is back" if info.get("reason") == "back" else "🎟️ Fill A Seat Alert",
+		blacklists_for=db.get_fillaseat_user_blacklists_for_shows,
+		make_view=make_blacklist_view,
+		image_ok=image_is_available,
+	)
 
 def fetch_events_logging_in_if_needed():
 	"""Fetch the events, logging in only when the site has dropped the session.
@@ -426,8 +357,9 @@ def fetch_events_logging_in_if_needed():
 
 def scrape_fillaseat():
 	"""One scrape cycle. Blocking (HTTP and database calls), so it runs in a
-	worker thread. Returns (new_shows, alert_message); new_shows is None when the
-	show-count guard held the scrape back. Raises on failure."""
+	worker thread. Returns (pending_alerts, warning): the alerts still to be
+	delivered, and the show-count guard's warning if the scrape looked
+	incomplete. Raises on failure."""
 	events = fetch_events_logging_in_if_needed()
 
 	# Process events, skipping rows without a usable ID or name
@@ -438,33 +370,45 @@ def scrape_fillaseat():
 		if not is_valid_show_id(event_id) or not show_name:
 			logger.warning(f"Skipping FillASeat event with unexpected data (keys: {sorted(event)})")
 			continue
-		show_url = f"https://www.fillaseatlasvegas.com/account/event_info.php?eid={event_id}"
-		image_url = f"https://static.fillaseat.com/images/events/{event_id}_std.jpg"
-
 		current_shows[event_id] = {
 			'name': show_name,
-			'url': show_url,
-			'image_url': image_url
+			'url': f"https://www.fillaseatlasvegas.com/account/event_info.php?eid={event_id}",
+			'image_url': f"https://static.fillaseat.com/images/events/{event_id}_std.jpg",
 		}
 
-	# Raises on a database error, so a failed read never looks like "no shows"
-	existing_shows = get_existing_shows()
+	warning = tracker.record_scrape(current_shows)
+	return tracker.pending_alerts(), warning
 
-	# Don't let an empty or partial scrape replace the stored shows
-	accept, alert = show_count_guard.check(len(current_shows), len(existing_shows))
-	if not accept:
-		return None, alert
+async def run_fillaseat_cycle():
+	"""Scrape, record, then deliver any pending alerts and mark them sent."""
+	try:
+		pending, warning = await asyncio.to_thread(scrape_fillaseat)
+	except Exception as e:
+		logger.error(f"An error occurred in fillaseat_task: {e}", exc_info=True)
+		message = failure_alerts.failure(e)
+		if message:
+			await send_discord_message(message)
+		return
 
-	# Decide what's new before the history is updated
-	known_ids = db.get_fillaseat_known_ids(current_shows.keys())
-	new_show_ids = pick_shows_to_alert(current_shows.keys(), existing_shows.keys(), known_ids, returning_show_filter)
-	new_shows = {show_id: current_shows[show_id] for show_id in new_show_ids}
-	logger.info(f"Found {len(new_shows)} new shows out of {len(current_shows)} total shows")
+	if warning:
+		# The show-count guard ignored this scrape's absences; it alerts on its own
+		await send_discord_message(warning)
+	else:
+		recovered = failure_alerts.success()
+		if recovered:
+			await send_discord_message(recovered)
 
-	# Update database
-	add_to_fillaseat_all_shows(current_shows)
-	replace_current_fillaseat_shows(current_shows)
-	return new_shows, None
+	if not pending:
+		logger.info("No new shows found in this cycle")
+		return
+	# Small delay to allow new images to become available
+	await asyncio.sleep(5)
+	delivered = await notify_users_about_new_shows(pending)
+	try:
+		await asyncio.to_thread(tracker.mark_alerted, delivered)
+	except Exception as e:
+		# The alerts stay pending and go out again next cycle
+		logger.error(f"Failed to mark FillASeat alerts as sent: {e}", exc_info=True)
 
 @tasks.loop(seconds=POLL_MIN_SECONDS)
 async def fillaseat_task():
@@ -485,31 +429,7 @@ async def fillaseat_task():
 
 		logger.info("Within operating hours (6 AM - 5 PM PST), proceeding with scraping")
 
-		try:
-			new_shows, alert = await asyncio.to_thread(scrape_fillaseat)
-			if new_shows is None:
-				# The show-count guard held this scrape back; it alerts on its own
-				if alert:
-					await send_discord_message(alert)
-			else:
-				recovered = failure_alerts.success()
-				if recovered:
-					await send_discord_message(recovered)
-
-			# Notify users about new shows
-			if new_shows:
-				logger.info("New shows found! Preparing notifications...")
-				# Add small delay to allow images to become available
-				await asyncio.sleep(5)
-				await notify_users_about_new_shows(new_shows)
-			else:
-				logger.info("No new shows found in this cycle")
-
-		except Exception as e:
-			logger.error(f"An error occurred in fillaseat_task: {e}", exc_info=True)
-			message = failure_alerts.failure(e)
-			if message:
-				await send_discord_message(message)
+		await run_fillaseat_cycle()
 
 	else:
 		logger.info(f"Outside operating hours (current: {current_time.hour}:00 PST), skipping scrape")
@@ -541,7 +461,8 @@ async def fillaseat_blacklist_add(ctx, show_id: str = discord.Option(description
 async def fillaseat_blacklist_remove(ctx, show_id: str = discord.Option(description="Show ID to remove from blacklist")):
 	user_id = ctx.author.id
 	try:
-		show_name = db.get_fillaseat_current_shows_name(show_id)
+		# Look in the full history, so shows that are no longer listed can be removed too
+		show_name = db.get_fillaseat_all_shows_name(show_id)
 		if show_name:
 			db.remove_fillaseat_user_blacklist(user_id, show_id)
 			await ctx.respond(f"**`{show_name}`** has been removed from your FillASeat blacklist.", ephemeral=True)
