@@ -13,8 +13,8 @@ import random
 import html
 from supabase_client import SupabaseDB
 from scraper_common import (
-	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, cookie_path, is_valid_show_id, load_cookies,
-	next_poll_seconds, page_headers, save_cookies, xhr_headers,
+	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, cookie_path, in_scrape_window, is_valid_show_id, load_cookies,
+	next_poll_seconds, scrape_hours, page_headers, save_cookies, xhr_headers,
 )
 from show_tracker import ShowTracker
 from alerts import deliver_alerts
@@ -381,11 +381,11 @@ async def scraping_task():
 	logger.info(f"HouseSeats task started at {current_time.strftime('%Y-%m-%d %H:%M:%S PST')}")
 	
 	# Check if current time is between 6 AM and 5 PM PST
-	if 6 <= current_time.hour < 17:
-		logger.info("Within operating hours (6 AM - 5 PM PST), proceeding with scraping")
+	if in_scrape_window(current_time.hour):
+		logger.info("Within scrape hours %s-%s PT, proceeding with scraping" % scrape_hours())
 		await run_houseseats_cycle()
 	else:
-		logger.info(f"Outside operating hours (current: {current_time.hour}:00 PST), skipping scrape")
+		logger.info(f"Outside scrape hours (current: {current_time.hour}:00 PT), skipping scrape")
 	
 	logger.info("HouseSeats task cycle completed")
 

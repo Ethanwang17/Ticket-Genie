@@ -1,10 +1,12 @@
 """Tests for the shared scraper helpers."""
 
+import os
 import unittest
+from unittest.mock import patch
 
 from scraper_common import (
     POLL_MAX_SECONDS, POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, ShowCountGuard,
-    is_valid_show_id, next_poll_seconds,
+    in_scrape_window, is_valid_show_id, next_poll_seconds, scrape_hours,
 )
 
 
@@ -87,6 +89,28 @@ class ShowIdTests(unittest.TestCase):
         self.assertTrue(is_valid_show_id("1234"))
         for bad in ("N/A", "", None, "12a", "1,2"):
             self.assertFalse(is_valid_show_id(bad))
+
+
+class ScrapeHoursTests(unittest.TestCase):
+    def hours(self, env):
+        with patch.dict(os.environ, env, clear=False):
+            for key in ("SCRAPE_START_HOUR", "SCRAPE_END_HOUR"):
+                if key not in env:
+                    os.environ.pop(key, None)
+            return scrape_hours(), [h for h in range(24) if in_scrape_window(h)]
+
+    def test_default_is_6am_to_5pm(self):
+        bounds, hours = self.hours({})
+        self.assertEqual(bounds, (6, 17))
+        self.assertEqual(hours, list(range(6, 17)))
+
+    def test_all_day(self):
+        _, hours = self.hours({"SCRAPE_START_HOUR": "0", "SCRAPE_END_HOUR": "24"})
+        self.assertEqual(hours, list(range(24)))
+
+    def test_invalid_values_fall_back_to_default(self):
+        for env in ({"SCRAPE_START_HOUR": "x"}, {"SCRAPE_START_HOUR": "18", "SCRAPE_END_HOUR": "6"}):
+            self.assertEqual(self.hours(env)[0], (6, 17))
 
 
 if __name__ == "__main__":

@@ -137,6 +137,27 @@ def next_poll_seconds():
 	return random.uniform(POLL_MIN_SECONDS, POLL_MAX_SECONDS)
 
 
+def scrape_hours():
+	"""The hours (Pacific time) the bots scrape in, as (start, end): from start
+	up to but not including end. Set SCRAPE_START_HOUR and SCRAPE_END_HOUR to
+	change them, e.g. 0 and 24 for all day. Defaults to 6 AM to 5 PM."""
+	try:
+		start = int(os.environ.get("SCRAPE_START_HOUR", 6))
+		end = int(os.environ.get("SCRAPE_END_HOUR", 17))
+	except ValueError:
+		logger.error("SCRAPE_START_HOUR / SCRAPE_END_HOUR must be whole numbers; using 6 and 17")
+		return 6, 17
+	if not (0 <= start < end <= 24):
+		logger.error(f"Scrape hours {start}-{end} are not valid (need 0 <= start < end <= 24); using 6 and 17")
+		return 6, 17
+	return start, end
+
+
+def in_scrape_window(hour):
+	start, end = scrape_hours()
+	return start <= hour < end
+
+
 class LoginBackoff:
 	"""Spaces out login attempts after the site rejects our credentials, so a
 	wrong or changed password doesn't mean ~250 failed logins a day (and a

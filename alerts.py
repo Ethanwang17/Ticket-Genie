@@ -11,6 +11,7 @@ shows) are sent as one digest instead of one message per show.
 
 import asyncio
 import logging
+import os
 
 import discord
 
@@ -43,12 +44,28 @@ def digest_text(shows):
 	return text if len(text) <= 1000 else text[:997] + "…"
 
 
+def dm_only_user_id():
+	"""For testing: set ALERT_DM_ONLY_USER_ID to one Discord user ID and DMs go
+	to that user only. The channel post and Pushover are unchanged."""
+	value = os.environ.get("ALERT_DM_ONLY_USER_ID", "").strip()
+	if not value:
+		return None
+	if not value.isdigit():
+		logger.error("ALERT_DM_ONLY_USER_ID must be a numeric Discord user ID; sending no DMs")
+		return 0  # matches nobody, so a typo never DMs everyone
+	return int(value)
+
+
 async def _members(bot):
+	only = dm_only_user_id()
 	members = {}
 	for guild in bot.guilds:
 		async for member in guild.fetch_members(limit=None):
-			if not member.bot:
-				members[member.id] = member
+			if member.bot or (only is not None and member.id != only):
+				continue
+			members[member.id] = member
+	if only is not None:
+		logger.info(f"ALERT_DM_ONLY_USER_ID is set: DMs limited to {len(members)} user(s)")
 	return list(members.values())
 
 

@@ -2,6 +2,7 @@
 replaced by recorders; nothing is sent."""
 
 import asyncio
+import os
 import types
 import unittest
 from unittest.mock import patch
@@ -111,6 +112,19 @@ class DeliverAlertsTests(unittest.TestCase):
         self.deliver(self.pending("1", reason="back"))
         self.assertTrue(self.channel_calls[0][0].startswith("🔁 Back:"))
         self.assertEqual(self.pushover_calls, ["back"])
+
+    def test_dm_only_user_setting_limits_dms_to_that_user(self):
+        with patch.dict(os.environ, {"ALERT_DM_ONLY_USER_ID": "2"}):
+            delivered = self.deliver(self.pending("1"))
+        self.assertEqual(delivered, {"1"})
+        self.assertEqual(len(self.channel_calls), 1)  # channel post unchanged
+        self.assertEqual(self.users[0].dms, [])
+        self.assertEqual(len(self.users[1].dms), 1)
+
+    def test_invalid_dm_only_user_setting_dms_nobody(self):
+        with patch.dict(os.environ, {"ALERT_DM_ONLY_USER_ID": "me"}):
+            self.deliver(self.pending("1"))
+        self.assertEqual(self.users[0].dms + self.users[1].dms, [])
 
     def test_digest_caps_fields_at_discord_limit(self):
         embed = alerts.digest_embed("X", self.pending(*[str(n) for n in range(40)]), discord.Color.red())

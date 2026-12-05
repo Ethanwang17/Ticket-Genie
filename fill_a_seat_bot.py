@@ -13,8 +13,8 @@ import logging
 import asyncio
 from supabase_client import SupabaseDB
 from scraper_common import (
-	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, cookie_path, is_valid_show_id, load_cookies,
-	next_poll_seconds, page_headers, save_cookies, xhr_headers,
+	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, cookie_path, in_scrape_window, is_valid_show_id, load_cookies,
+	next_poll_seconds, scrape_hours, page_headers, save_cookies, xhr_headers,
 )
 from show_tracker import ShowTracker
 from alerts import deliver_alerts
@@ -418,21 +418,18 @@ async def fillaseat_task():
 	current_time = datetime.now(PST_TIMEZONE)
 	logger.info(f"FillASeat task started at {current_time.strftime('%Y-%m-%d %H:%M:%S PST')}")
 
-	start_hour = 6
-	end_hour = 17
-
-	if start_hour <= current_time.hour < end_hour:
+	if in_scrape_window(current_time.hour):
 		# Add a small chance to skip a cycle entirely to simulate a "break"
 		if random.random() < 0.02:  # 2% chance to skip (take a break)
 			logger.info("Taking a random break (skipping this cycle) to mimic human behavior.")
 			return
 
-		logger.info("Within operating hours (6 AM - 5 PM PST), proceeding with scraping")
+		logger.info("Within scrape hours %s-%s PT, proceeding with scraping" % scrape_hours())
 
 		await run_fillaseat_cycle()
 
 	else:
-		logger.info(f"Outside operating hours (current: {current_time.hour}:00 PST), skipping scrape")
+		logger.info(f"Outside scrape hours (current: {current_time.hour}:00 PT), skipping scrape")
 
 	logger.info("FillASeat task cycle completed")
 
