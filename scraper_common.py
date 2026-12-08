@@ -1,5 +1,6 @@
 """Helpers shared by both scrapers: request headers, cookie storage, the poll
-interval, the show-count guard, ID validation, login backoff and failure alerts."""
+interval, the show-count guard, ID validation, login backoff, failure alerts and
+the heartbeat for monitoring."""
 
 import json
 import logging
@@ -7,6 +8,7 @@ import os
 import random
 import time
 
+import requests
 from requests.utils import cookiejar_from_dict, dict_from_cookiejar
 
 logger = logging.getLogger(__name__)
@@ -222,10 +224,17 @@ class FailureAlerts:
 		self.consecutive_failures = 0
 		self.failing_since = None
 		self.last_alert_at = None
+		self.last_error = None
+
+	@property
+	def alerted(self):
+		"""True while the bot is failing and an alert has gone out."""
+		return self.last_alert_at is not None
 
 	def failure(self, error, now=None):
 		now = time.time() if now is None else now
 		self.consecutive_failures += 1
+		self.last_error = str(error)
 		if self.failing_since is None:
 			self.failing_since = now
 		failing_for = int((now - self.failing_since) // 60)
@@ -259,3 +268,47 @@ def is_valid_show_id(show_id):
 	"""Every ID either site has ever used is numeric; anything else means the
 	page or data format changed and the row shouldn't be stored or alerted."""
 	return isinstance(show_id, (str, int)) and str(show_id).isdigit()
+
+
+class Heartbeat:
+	"""Reports to an Uptime Kuma push monitor that a bot's loop is alive, after
+	every loop iteration, if url_env names a set environment variable.
+
+	It says "up" while the bot works, including outside scrape hours, and
+	"down" only once FailureAlerts has decided the bot is failing, so Uptime
+	Kuma notifies once per outage rather than on every failed cycle. If the
+	process or the loop dies, the pings stop and Uptime Kuma notices that too.
+	"""
+
+	def __init__(self, site, url_env, timeout=5):
+		self.site = site
+		self.url_env = url_env
+		self.timeout = timeout
+		self._ping_failing = False
+
+	def _push_url(self):
+		"""The push URL without its query string (Kuma's copy button includes
+		?status=up&msg=OK&ping=, which beat() sets itself)."""
+		url = os.environ.get(self.url_env, "").strip()
+		return url.split("?", 1)[0] if url else ""
+
+	def beat(self, up=True, message="OK"):
+		"""Blocking; call it from a worker thread. Never raises."""
+		url = self._push_url()
+		if not url:
+			return
+		try:
+			response = requests.get(
+				url,
+				params={"status": "up" if up else "down", "msg": str(message)[:200], "ping": ""},
+				timeout=self.timeout,
+			)
+			response.raise_for_status()
+			if self._ping_failing:
+				logger.info(f"{self.site}: Uptime Kuma pings working again")
+			self._ping_failing = False
+		except Exception as e:
+			# Log once per run of failures; the monitor itself will notice
+			if not self._ping_failing:
+				logger.warning(f"{self.site}: Uptime Kuma ping failed: {e}")
+			self._ping_failing = True

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from scraper_common import (
-    POLL_MAX_SECONDS, POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, ShowCountGuard,
+    POLL_MAX_SECONDS, POLL_MIN_SECONDS, FailureAlerts, Heartbeat, LoginBackoff, ShowCountGuard,
     in_scrape_window, is_valid_show_id, next_poll_seconds, scrape_hours,
 )
 
@@ -111,6 +111,46 @@ class ScrapeHoursTests(unittest.TestCase):
     def test_invalid_values_fall_back_to_default(self):
         for env in ({"SCRAPE_START_HOUR": "x"}, {"SCRAPE_START_HOUR": "18", "SCRAPE_END_HOUR": "6"}):
             self.assertEqual(self.hours(env)[0], (6, 17))
+
+
+class HeartbeatTests(unittest.TestCase):
+    def test_no_url_means_no_request(self):
+        with patch.dict(os.environ, {}, clear=False), patch("scraper_common.requests.get") as get:
+            os.environ.pop("TEST_HEARTBEAT_URL", None)
+            Heartbeat("t", "TEST_HEARTBEAT_URL").beat()
+        get.assert_not_called()
+
+    def test_pings_push_url_without_its_query_string(self):
+        url = "http://kuma:3001/api/push/abc?status=up&msg=OK&ping="
+        with patch.dict(os.environ, {"TEST_HEARTBEAT_URL": url}), patch("scraper_common.requests.get") as get:
+            Heartbeat("t", "TEST_HEARTBEAT_URL").beat(up=False, message="failing: x")
+        args, kwargs = get.call_args
+        self.assertEqual(args[0], "http://kuma:3001/api/push/abc")
+        self.assertEqual(kwargs["params"]["status"], "down")
+        self.assertEqual(kwargs["params"]["msg"], "failing: x")
+        self.assertIn("timeout", kwargs)
+
+    def test_ping_failure_never_raises_and_logs_once(self):
+        beat = Heartbeat("t", "TEST_HEARTBEAT_URL")
+        with patch.dict(os.environ, {"TEST_HEARTBEAT_URL": "http://kuma/api/push/x"}), \
+                patch("scraper_common.requests.get", side_effect=OSError("down")), \
+                self.assertLogs("scraper_common", level="WARNING") as logs:
+            beat.beat()
+            beat.beat()
+        self.assertEqual(len(logs.records), 1)
+
+
+class FailureStateTests(unittest.TestCase):
+    def test_alerted_and_last_error_follow_the_failure_run(self):
+        f = FailureAlerts("t", alert_after_failures=2)
+        f.failure("boom", now=0)
+        self.assertFalse(f.alerted)
+        f.failure("boom 2", now=1)
+        self.assertTrue(f.alerted)
+        self.assertEqual(f.last_error, "boom 2")
+        f.success(now=2)
+        self.assertFalse(f.alerted)
+        self.assertIsNone(f.last_error)
 
 
 if __name__ == "__main__":

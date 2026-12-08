@@ -56,26 +56,32 @@ try:
 	async def main():
 		if not fillaseat_token or not houseseats_token:
 			logger.critical("Bot tokens are missing! Exiting.")
-			return
+			return 1
 
 		logger.info("Starting bots...")
 
-		# Create tasks for both bots
 		# We use bot.start() instead of bot.run() because bot.run() is blocking and creates its own loop handling
 		# running multiple bots in the same process requires sharing the asyncio loop
-		tasks = [
-			house_seats_bot.bot.start(houseseats_token),
-			fill_a_seat_bot.bot.start(fillaseat_token)
-		]
+		tasks = {
+			asyncio.create_task(house_seats_bot.bot.start(houseseats_token)): "HouseSeats",
+			asyncio.create_task(fill_a_seat_bot.bot.start(fillaseat_token)): "FillASeat",
+		}
 
-		try:
-			await asyncio.gather(*tasks)
-		except Exception as e:
-			logger.error(f"Error running bots: {e}", exc_info=True)
+		# bot.start() only returns or raises when a bot has stopped for good. Then
+		# exit with an error, so Docker's restart policy brings both back up.
+		done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+		for task in done:
+			error = task.exception()
+			if error:
+				logger.critical(f"{tasks[task]} bot stopped with an error: {error}", exc_info=error)
+			else:
+				logger.critical(f"{tasks[task]} bot stopped unexpectedly")
+		return 1
 
 	if __name__ == "__main__":
+		exit_code = 0
 		try:
-			loop.run_until_complete(main())
+			exit_code = loop.run_until_complete(main()) or 0
 		except KeyboardInterrupt:
 			logger.info("Received shutdown signal (Ctrl+C). Exiting...")
 		except Exception as e:
@@ -85,6 +91,7 @@ try:
 		finally:
 			logger.info("Cleaning up...")
 			loop.close()
+		sys.exit(exit_code)
 
 except Exception as e:
 	logger.critical(f"Fatal error during import or setup: {e}", exc_info=True)

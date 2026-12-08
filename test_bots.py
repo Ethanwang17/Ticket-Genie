@@ -241,6 +241,48 @@ class HouseSeatsTests(BotTestCase):
         self.run_cycles([ScriptedSession(gets=[SHOWS_PAGE] * 2)], 2)
         self.assertEqual(self.notified, [{"102"}, {"102"}])
 
+    def test_failure_while_sending_keeps_alerts_pending(self):
+        self.seed(101)
+
+        async def broken_notify(pending):
+            raise RuntimeError("discord down")
+
+        with patch.object(self.house.requests, "Session", return_value=ScriptedSession(gets=[SHOWS_PAGE])), \
+                patch.object(self.house, "notify_users_about_new_shows", broken_notify), \
+                patch.object(self.house, "send_discord_message", lambda **_: asyncio.sleep(0, True)):
+            asyncio.run(self.house.run_houseseats_cycle())
+
+        self.assertTrue(self.house.db.row("houseseats", "102")["alert_pending"])
+        self.assertEqual(self.house.failure_alerts.consecutive_failures, 1)
+
+    # --- Loop guard and heartbeat ---
+
+    def run_loop_once(self, iteration):
+        beats = []
+        with patch.object(self.house, "scraping_task_iteration", iteration), \
+                patch.object(self.house.heartbeat, "beat", side_effect=lambda up, msg: beats.append((up, msg))), \
+                patch.object(self.house, "send_discord_message", lambda **_: asyncio.sleep(0, True)):
+            asyncio.run(self.house.scraping_task.coro())
+        return beats
+
+    def test_loop_survives_an_unexpected_error_and_still_beats(self):
+        async def boom():
+            raise RuntimeError("unexpected")
+
+        beats = self.run_loop_once(boom)
+        self.assertEqual(beats, [(True, "OK")])  # one failure is not yet an outage
+        self.assertEqual(self.house.failure_alerts.consecutive_failures, 1)
+
+    def test_heartbeat_reports_down_once_the_bot_is_failing(self):
+        async def boom():
+            raise RuntimeError("unexpected")
+
+        for _ in range(2):
+            self.run_loop_once(boom)
+        beats = self.run_loop_once(boom)
+        self.assertFalse(beats[0][0])
+        self.assertIn("unexpected", beats[0][1])
+
     # --- Failure messages ---
 
     def test_repeated_failures_alert_once_then_report_recovery(self):

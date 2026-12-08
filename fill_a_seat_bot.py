@@ -13,7 +13,7 @@ import logging
 import asyncio
 from supabase_client import SupabaseDB
 from scraper_common import (
-	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, cookie_path, in_scrape_window, is_valid_show_id, load_cookies,
+	POLL_MIN_SECONDS, FailureAlerts, Heartbeat, LoginBackoff, cookie_path, in_scrape_window, is_valid_show_id, load_cookies,
 	next_poll_seconds, scrape_hours, page_headers, save_cookies, xhr_headers,
 )
 from show_tracker import ShowTracker
@@ -68,6 +68,7 @@ load_session_cookies(session)
 
 login_backoff = LoginBackoff("FillASeat")
 failure_alerts = FailureAlerts("FillASeat")
+heartbeat = Heartbeat("fillaseat", "FILLASEAT_HEARTBEAT_URL")
 
 # One fixed set of page headers for the life of the process
 headers = page_headers(referer=LOGIN_PAGE_URL)
@@ -403,15 +404,22 @@ async def run_fillaseat_cycle():
 		return
 	# Small delay to allow new images to become available
 	await asyncio.sleep(5)
-	delivered = await notify_users_about_new_shows(pending)
+	try:
+		delivered = await notify_users_about_new_shows(pending)
+	except Exception as e:
+		# Nothing is marked as sent, so the alerts go out again next cycle
+		logger.error(f"Failed to send FillASeat alerts: {e}", exc_info=True)
+		message = failure_alerts.failure(f"sending alerts failed: {e}")
+		if message:
+			await send_discord_message(message_text=message)
+		return
 	try:
 		await asyncio.to_thread(tracker.mark_alerted, delivered)
 	except Exception as e:
 		# The alerts stay pending and go out again next cycle
 		logger.error(f"Failed to mark FillASeat alerts as sent: {e}", exc_info=True)
 
-@tasks.loop(seconds=POLL_MIN_SECONDS)
-async def fillaseat_task():
+async def fillaseat_task_iteration():
 	# Pick a fresh random wait before the next cycle
 	fillaseat_task.change_interval(seconds=next_poll_seconds())
 
@@ -432,6 +440,21 @@ async def fillaseat_task():
 		logger.info(f"Outside scrape hours (current: {current_time.hour}:00 PT), skipping scrape")
 
 	logger.info("FillASeat task cycle completed")
+
+@tasks.loop(seconds=POLL_MIN_SECONDS)
+async def fillaseat_task():
+	try:
+		await fillaseat_task_iteration()
+	except Exception as e:
+		# Never let an error stop the loop for good; the next iteration retries
+		logger.error(f"Unexpected error in FillASeat loop: {e}", exc_info=True)
+		message = failure_alerts.failure(e)
+		if message:
+			await send_discord_message(message_text=message)
+	finally:
+		up = not failure_alerts.alerted
+		message = "OK" if up else f"failing: {failure_alerts.last_error}"
+		await asyncio.to_thread(heartbeat.beat, up, message)
 
 @fillaseat_task.before_loop
 async def before_fillaseat_task():
@@ -583,7 +606,7 @@ async def on_connect():
 
 @bot.event
 async def on_disconnect():
-	logger.warning("FillASeat Bot disconnected from Discord")
+	logger.info("FillASeat Bot disconnected from Discord (it reconnects on its own)")
 
 @bot.event
 async def on_resumed():

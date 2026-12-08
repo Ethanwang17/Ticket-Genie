@@ -13,7 +13,7 @@ import random
 import html
 from supabase_client import SupabaseDB
 from scraper_common import (
-	POLL_MIN_SECONDS, FailureAlerts, LoginBackoff, cookie_path, in_scrape_window, is_valid_show_id, load_cookies,
+	POLL_MIN_SECONDS, FailureAlerts, Heartbeat, LoginBackoff, cookie_path, in_scrape_window, is_valid_show_id, load_cookies,
 	next_poll_seconds, scrape_hours, page_headers, save_cookies, xhr_headers,
 )
 from show_tracker import ShowTracker
@@ -140,6 +140,7 @@ HOUSESEATS_COOKIES_PATH = cookie_path("houseseats_cookies.json")
 session = None
 login_backoff = LoginBackoff("HouseSeats")
 failure_alerts = FailureAlerts("HouseSeats")
+heartbeat = Heartbeat("houseseats", "HOUSESEATS_HEARTBEAT_URL")
 
 # Whether the shows endpoint splits its list into pages (via start=). Unknown
 # until a fetch asks for a second page. page_size is the first page's length at
@@ -310,7 +311,15 @@ async def run_houseseats_cycle():
 	if not pending:
 		logger.info("No new shows found in this cycle")
 		return
-	delivered = await notify_users_about_new_shows(pending)
+	try:
+		delivered = await notify_users_about_new_shows(pending)
+	except Exception as e:
+		# Nothing is marked as sent, so the alerts go out again next cycle
+		logger.error(f"Failed to send HouseSeats alerts: {e}", exc_info=True)
+		message = failure_alerts.failure(f"sending alerts failed: {e}")
+		if message:
+			await send_discord_message(message_text=message)
+		return
 	try:
 		await asyncio.to_thread(tracker.mark_alerted, delivered)
 	except Exception as e:
@@ -371,8 +380,7 @@ async def notify_users_about_new_shows(new_shows):
 		make_view=make_blacklist_view,
 	)
 
-@tasks.loop(seconds=POLL_MIN_SECONDS)
-async def scraping_task():
+async def scraping_task_iteration():
 	# Pick a fresh random wait before the next cycle
 	scraping_task.change_interval(seconds=next_poll_seconds())
 
@@ -380,7 +388,6 @@ async def scraping_task():
 	current_time = datetime.now(PST_TIMEZONE)
 	logger.info(f"HouseSeats task started at {current_time.strftime('%Y-%m-%d %H:%M:%S PST')}")
 	
-	# Check if current time is between 6 AM and 5 PM PST
 	if in_scrape_window(current_time.hour):
 		logger.info("Within scrape hours %s-%s PT, proceeding with scraping" % scrape_hours())
 		await run_houseseats_cycle()
@@ -388,6 +395,21 @@ async def scraping_task():
 		logger.info(f"Outside scrape hours (current: {current_time.hour}:00 PT), skipping scrape")
 	
 	logger.info("HouseSeats task cycle completed")
+
+@tasks.loop(seconds=POLL_MIN_SECONDS)
+async def scraping_task():
+	try:
+		await scraping_task_iteration()
+	except Exception as e:
+		# Never let an error stop the loop for good; the next iteration retries
+		logger.error(f"Unexpected error in HouseSeats loop: {e}", exc_info=True)
+		message = failure_alerts.failure(e)
+		if message:
+			await send_discord_message(message_text=message)
+	finally:
+		up = not failure_alerts.alerted
+		message = "OK" if up else f"failing: {failure_alerts.last_error}"
+		await asyncio.to_thread(heartbeat.beat, up, message)
 
 @scraping_task.before_loop
 async def before_scraping_task():
@@ -413,7 +435,7 @@ async def on_connect():
 
 @bot.event
 async def on_disconnect():
-	logger.warning("HouseSeats Bot disconnected from Discord")
+	logger.info("HouseSeats Bot disconnected from Discord (it reconnects on its own)")
 
 @bot.event
 async def on_resumed():
