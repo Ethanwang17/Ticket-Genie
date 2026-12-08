@@ -8,7 +8,6 @@ from discord.ext import tasks
 import random
 from datetime import datetime
 import pytz
-from discord.ui import Button, View
 import logging
 import asyncio
 from supabase_client import SupabaseDB
@@ -18,6 +17,7 @@ from scraper_common import (
 )
 from show_tracker import ShowTracker
 from alerts import deliver_alerts
+from bot_common import BotKit, require_int_env
 
 logging.basicConfig(
 	level=logging.INFO,
@@ -31,7 +31,7 @@ logger.info("FillASeat Bot initializing...")
 USERNAME = os.environ.get('FILLASEAT_USERNAME')
 PASSWORD = os.environ.get('FILLASEAT_PASSWORD')
 DISCORD_BOT_TOKEN = os.environ.get('FILLASEAT_DISCORD_BOT_TOKEN')
-DISCORD_CHANNEL_ID = int(os.environ.get('FILLASEAT_DISCORD_CHANNEL_ID'))
+DISCORD_CHANNEL_ID = require_int_env('FILLASEAT_DISCORD_CHANNEL_ID')
 PST_TIMEZONE = pytz.timezone('America/Los_Angeles')
 
 # (connect timeout, read timeout) in seconds for all normal HTTP requests.
@@ -73,53 +73,6 @@ heartbeat = Heartbeat("fillaseat", "FILLASEAT_HEARTBEAT_URL")
 # One fixed set of page headers for the life of the process
 headers = page_headers(referer=LOGIN_PAGE_URL)
 
-# Add Pushover notification function
-def send_pushover_notification(message, title=None, url=None, image_url=None):
-    user_key = os.environ.get('PUSHOVER_USER_KEY')
-    api_token = os.environ.get('FILLASEAT_PUSHOVER_API_TOKEN')
-    
-    if not user_key or not api_token:
-        # Silently return if keys aren't set to avoid log spam
-        return False
-
-    data = {
-        "token": api_token,
-        "user": user_key,
-        "message": message
-    }
-    
-    if title:
-        data["title"] = title
-    if url:
-        data["url"] = url
-        
-    files = {}
-    if image_url:
-        try:
-            # We must download the image bytes because Pushover requires the file itself,
-            # it cannot fetch from a URL on its own.
-            img_response = requests.get(image_url, timeout=5)
-            if img_response.status_code == 200:
-                # ("filename", file_bytes, "mime_type")
-                files["attachment"] = ("show_image.jpg", img_response.content, "image/jpeg")
-        except Exception as e:
-            logger.error(f"Failed to download image for Pushover: {e}")
-
-    try:
-        # If files is provided, requests sends a multipart/form-data request
-        response = requests.post(
-            "https://api.pushover.net/1/messages.json",
-            data=data,
-            files=files if files else None,
-            timeout=HTTP_TIMEOUT,
-        )
-        response.raise_for_status()
-        logger.info(f"Pushover notification sent: {title}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to send Pushover notification: {e}")
-        return False
-
 # Initialize Discord bot
 intents = discord.Intents.default()
 intents.guilds = True
@@ -130,6 +83,14 @@ bot = discord.Bot(intents=intents)
 logger.info("Connecting to Supabase database...")
 db = SupabaseDB()
 tracker = ShowTracker(db, "fillaseat", "FillASeat")
+kit = BotKit(
+	bot, db, site="fillaseat", label="FillASeat", channel_id=DISCORD_CHANNEL_ID,
+	pushover_token_env="FILLASEAT_PUSHOVER_API_TOKEN", command_prefix="fillaseat_",
+)
+kit.register_commands(all_shows_command="fillaseat_all_shows")
+send_discord_message = kit.send_channel
+send_pushover_notification = kit.send_pushover
+make_blacklist_view = kit.blacklist_view
 logger.info("Supabase database connection established")
 
 def get_sessid(session, headers):
@@ -225,10 +186,8 @@ def fetch_events(session, headers):
 	
 	match = re.search(r'getEventsSelect_cb\((.*)\)', response.text, re.DOTALL)
 	if not match:
-		logger.error("Response does not match expected JSONP format.")
-		logger.error("----- Response Start -----")
-		logger.error(response.text)
-		logger.error("----- Response End -----")
+		# Log only the start: enough to see what came back without dumping a whole page
+		logger.error(f"Response does not match expected JSONP format. Start of response: {response.text[:300]!r}")
 		# If we can't parse JSONP but it wasn't a clear login page, 
 		# it might still be an auth issue or just a changed format.
 		# For now, we'll treat it as a generic exception unless it's clearly auth.
@@ -244,60 +203,6 @@ def fetch_events(session, headers):
 	logger.info(f"Successfully fetched {len(events)} FillASeat events")
 	
 	return events
-
-async def send_discord_message(message_text=None, embeds=None):
-	"""Post to the bot's channel. Returns True if it was sent."""
-	try:
-		channel = await bot.fetch_channel(DISCORD_CHANNEL_ID)
-		if channel is None:
-			logger.error(f"Channel with ID {DISCORD_CHANNEL_ID} not found.")
-			return False
-		if embeds:
-			await channel.send(content=message_text, embeds=embeds)
-		else:
-			await channel.send(content=message_text)
-		logger.info("Discord message sent successfully!")
-		return True
-	except Exception as e:
-		logger.error(f"Failed to send Discord message. Error: {e}")
-		return False
-
-class BlacklistButton(Button):
-	def __init__(self, show_id: str, show_name: str, user_id: int):
-		super().__init__(label="Blacklist", style=discord.ButtonStyle.secondary)
-		self.show_id = show_id
-		self.show_name = show_name
-		self.user_id = user_id
-
-	async def callback(self, interaction: discord.Interaction):
-		try:
-			# Defer the response immediately to prevent timeout
-			await interaction.response.defer()
-			
-			# Check if the user is blacklisting their own message
-			if interaction.user.id != self.user_id:
-				await interaction.followup.send("You can only blacklist shows for yourself.", ephemeral=True)
-				return
-			
-			try:
-				db.add_fillaseat_user_blacklist(interaction.user.id, self.show_id)
-				await interaction.followup.send(
-					f"**`{self.show_name}`** has been added to your FillASeat blacklist.",
-					ephemeral=True
-				)
-			except Exception as e:
-				logger.error(f"Error adding show to FillASeat blacklist: {e}")
-				await interaction.followup.send(
-					"An error occurred while adding to the blacklist.",
-					ephemeral=True
-				)
-		except Exception as e:
-			logger.error(f"Error in BlacklistButton callback: {e}")
-
-def make_blacklist_view(show_id, show_name, user_id):
-	view = View(timeout=3600)
-	view.add_item(BlacklistButton(show_id, show_name, user_id))
-	return view
 
 def image_is_available(url):
 	"""FillASeat images can appear a little after the event; skip missing ones."""
@@ -463,131 +368,6 @@ async def before_fillaseat_task():
 	logger.info("FillASeat bot is ready, starting periodic task...")
 
 # Add your slash commands here
-@bot.slash_command(name="fillaseat_blacklist_add", description="Add a show to your FillASeat blacklist")
-async def fillaseat_blacklist_add(ctx, show_id: str = discord.Option(description="Show ID to blacklist")):
-	user_id = ctx.author.id
-	try:
-		show_name = db.get_fillaseat_all_shows_name(show_id)
-		if show_name:
-			db.add_fillaseat_user_blacklist(user_id, show_id)
-			await ctx.respond(f"**`{show_name}`** has been added to your FillASeat blacklist.", ephemeral=True)
-		else:
-			await ctx.respond("Show ID not found in the FillASeat shows list. Please check the ID and try again.", ephemeral=True)
-	except Exception as e:
-		logger.error(f"Error adding show to FillASeat blacklist: {e}")
-		await ctx.respond("An error occurred while adding to the FillASeat blacklist.", ephemeral=True)
-
-@bot.slash_command(name="fillaseat_blacklist_remove", description="Remove a show from your FillASeat blacklist")
-async def fillaseat_blacklist_remove(ctx, show_id: str = discord.Option(description="Show ID to remove from blacklist")):
-	user_id = ctx.author.id
-	try:
-		# Look in the full history, so shows that are no longer listed can be removed too
-		show_name = db.get_fillaseat_all_shows_name(show_id)
-		if show_name:
-			db.remove_fillaseat_user_blacklist(user_id, show_id)
-			await ctx.respond(f"**`{show_name}`** has been removed from your FillASeat blacklist.", ephemeral=True)
-		else:
-			await ctx.respond("Show ID not found. Please check the ID and try again.", ephemeral=True)
-	except Exception as e:
-		logger.error(f"Error removing show from FillASeat blacklist: {e}")
-		await ctx.respond("An error occurred while removing from the FillASeat blacklist.", ephemeral=True)
-
-@bot.slash_command(name="fillaseat_blacklist_list", description="List all shows in your FillASeat blacklist")
-async def fillaseat_blacklist_list(ctx):
-	user_id = ctx.author.id
-	try:
-		show_names = db.get_fillaseat_user_blacklists_names(user_id)
-		if show_names:
-			await ctx.respond("Your FillASeat blacklisted shows:\n" + "\n".join(show_names), ephemeral=True)
-		else:
-			await ctx.respond("Your FillASeat blacklist is empty.", ephemeral=True)
-	except Exception as e:
-		logger.error(f"Error fetching FillASeat blacklist: {e}")
-		await ctx.respond("An error occurred while fetching your FillASeat blacklist.", ephemeral=True)
-
-@bot.slash_command(name="fillaseat_all_shows", description="List all FillASeat shows ever seen")
-async def fillaseat_all_shows(ctx):
-	try:
-		all_shows = db.get_fillaseat_all_shows()
-		if not all_shows:
-			await ctx.respond("No shows found in the database.", ephemeral=True)
-			return
-
-		# Create embeds (Discord has a limit of 25 fields per embed)
-		embeds = []
-		current_embed = discord.Embed(title="All FillASeat Shows History", color=discord.Color.blue())
-		field_count = 0
-		
-		for show in all_shows:
-			if field_count == 25:  # Start a new embed when we hit the limit
-				embeds.append(current_embed)
-				current_embed = discord.Embed(title="All FillASeat Shows History (Continued)", color=discord.Color.blue())
-				field_count = 0
-			
-			current_embed.add_field(
-				name=f"{show['name']} (ID: {show['id']})",
-				value="\u200b",  # Zero-width space as value
-				inline=True
-			)
-			field_count += 1
-
-		# Add the last embed if it has any fields
-		if field_count > 0:
-			embeds.append(current_embed)
-
-		# Send all embeds
-		for embed in embeds:
-			await ctx.respond(embed=embed, ephemeral=True)
-	except Exception as e:
-		logger.error(f"Error fetching all FillASeat shows: {e}")
-		await ctx.respond("An error occurred while fetching the shows.", ephemeral=True)
-
-@bot.slash_command(name="fillaseat_current_shows", description="List currently available FillASeat shows")
-async def fillaseat_current_shows(ctx):
-	try:
-		current_shows = db.get_fillaseat_current_shows()
-		if not current_shows:
-			await ctx.respond("No current shows available.", ephemeral=True)
-			return
-
-		# Create embeds (Discord has a limit of 25 fields per embed)
-		embeds = []
-		current_embed = discord.Embed(title="Currently Available FillASeat Shows", color=discord.Color.green())
-		field_count = 0
-		
-		for show in current_shows:
-			if field_count == 25:  # Start a new embed when we hit the limit
-				embeds.append(current_embed)
-				current_embed = discord.Embed(title="Currently Available FillASeat Shows (Continued)", color=discord.Color.green())
-				field_count = 0
-			
-			# Add thumbnail if image exists and is accessible
-			if show['image_url'] and field_count == 0:  # Only check first show in each embed
-				try:
-					image_response = session.head(show['image_url'], timeout=5)
-					if image_response.status_code == 200:
-						current_embed.set_thumbnail(url=show['image_url'])
-				except Exception as e:
-					logger.error(f"Error checking image for show {show['id']}: {e}")
-			
-			current_embed.add_field(
-				name=f"{show['name']} (ID: {show['id']})",
-				value="\u200b",  # Zero-width space as value
-				inline=True
-			)
-			field_count += 1
-
-		# Add the last embed if it has any fields
-		if field_count > 0:
-			embeds.append(current_embed)
-
-		# Send all embeds
-		for embed in embeds:
-			await ctx.respond(embed=embed, ephemeral=True)
-	except Exception as e:
-		logger.error(f"Error fetching current FillASeat shows: {e}")
-		await ctx.respond("An error occurred while fetching the shows.", ephemeral=True)
-
 # Bot event handlers
 @bot.event
 async def on_ready():

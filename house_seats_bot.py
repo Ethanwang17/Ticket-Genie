@@ -6,7 +6,6 @@ import discord
 from discord.ext import tasks
 import requests
 import re
-from discord.ui import Button, View
 import pytz
 from datetime import datetime
 import random
@@ -18,12 +17,13 @@ from scraper_common import (
 )
 from show_tracker import ShowTracker
 from alerts import deliver_alerts
+from bot_common import BotKit, require_int_env
 
 # environment variables
 HOUSESEATS_EMAIL = os.environ.get('HOUSESEATS_EMAIL')
 HOUSESEATS_PASSWORD = os.environ.get('HOUSESEATS_PASSWORD')
 DISCORD_BOT_TOKEN = os.environ.get('HOUSESEATS_DISCORD_BOT_TOKEN')
-DISCORD_CHANNEL_ID = int(os.environ.get('HOUSESEATS_DISCORD_CHANNEL_ID'))
+DISCORD_CHANNEL_ID = require_int_env('HOUSESEATS_DISCORD_CHANNEL_ID')
 
 # (connect timeout, read timeout) in seconds for all normal HTTP requests.
 HTTP_TIMEOUT = (10, 30)
@@ -36,53 +36,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 logger.info("HouseSeats Bot initializing...")
-
-# Add Pushover notification function
-def send_pushover_notification(message, title=None, url=None, image_url=None):
-    user_key = os.environ.get('PUSHOVER_USER_KEY')
-    api_token = os.environ.get('HOUSESEATS_PUSHOVER_API_TOKEN')
-    
-    if not user_key or not api_token:
-        # Silently return if keys aren't set to avoid log spam
-        return False
-
-    data = {
-        "token": api_token,
-        "user": user_key,
-        "message": message
-    }
-    
-    if title:
-        data["title"] = title
-    if url:
-        data["url"] = url
-        
-    files = {}
-    if image_url:
-        try:
-            # We must download the image bytes because Pushover requires the file itself,
-            # it cannot fetch from a URL on its own.
-            img_response = requests.get(image_url, timeout=5)
-            if img_response.status_code == 200:
-                # ("filename", file_bytes, "mime_type")
-                files["attachment"] = ("show_image.jpg", img_response.content, "image/jpeg")
-        except Exception as e:
-            logger.error(f"Failed to download image for Pushover: {e}")
-
-    try:
-        # If files is provided, requests sends a multipart/form-data request
-        response = requests.post(
-            "https://api.pushover.net/1/messages.json",
-            data=data,
-            files=files if files else None,
-            timeout=HTTP_TIMEOUT,
-        )
-        response.raise_for_status()
-        logger.info(f"Pushover notification sent: {title}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to send Pushover notification: {e}")
-        return False
 
 # Initialize Discord bot with necessary intents and application commands
 intents = discord.Intents.default()
@@ -99,23 +52,14 @@ db = SupabaseDB()
 logger.info("Supabase database connection established")
 
 tracker = ShowTracker(db, "houseseats", "HouseSeats")
-
-async def send_discord_message(message_text=None, embeds=None):
-	"""Post to the bot's channel. Returns True if it was sent."""
-	try:
-		channel = await bot.fetch_channel(DISCORD_CHANNEL_ID)
-		if channel is None:
-			logger.error(f"Channel with ID {DISCORD_CHANNEL_ID} not found.")
-			return False
-		if embeds:
-			await channel.send(content=message_text, embeds=embeds)
-		else:
-			await channel.send(content=message_text)
-		logger.info("Discord message sent successfully!")
-		return True
-	except Exception as e:
-		logger.error(f"Failed to send Discord message. Error: {e}")
-		return False
+kit = BotKit(
+	bot, db, site="houseseats", label="House Seats", channel_id=DISCORD_CHANNEL_ID,
+	pushover_token_env="HOUSESEATS_PUSHOVER_API_TOKEN", command_prefix="",
+)
+kit.register_commands(all_shows_command="houseseats_all_shows")
+send_discord_message = kit.send_channel
+send_pushover_notification = kit.send_pushover
+make_blacklist_view = kit.blacklist_view
 
 class HouseSeatsAuthError(Exception):
 	pass
@@ -326,49 +270,6 @@ async def run_houseseats_cycle():
 		# The alerts stay pending and go out again next cycle
 		logger.error(f"Failed to mark HouseSeats alerts as sent: {e}", exc_info=True)
 
-# Modify the BlacklistButton class to include show_name
-class BlacklistButton(Button):
-	def __init__(self, show_id: str, show_name: str, user_id: int):
-		super().__init__(
-			label="🚫 Blacklist Show",
-			style=discord.ButtonStyle.primary,
-			custom_id=f"blacklist_{show_id}_{user_id}"  # Unique custom_id
-		)
-		self.show_id = show_id
-		self.show_name = show_name  # Store the show name
-		self.user_id = user_id
-
-	async def callback(self, interaction: discord.Interaction):
-		try:
-			# Defer the response immediately to prevent timeout
-			await interaction.response.defer()
-			
-			# Check if the user is blacklisting their own message
-			if interaction.user.id != self.user_id:
-				await interaction.followup.send("You can only blacklist shows for yourself.", ephemeral=True)
-				return
-			
-			try:
-				db.add_houseseats_user_blacklist(interaction.user.id, self.show_id)
-				await interaction.followup.send(
-					f"**`{self.show_name}`** has been added to your blacklist.",
-					ephemeral=True
-				)
-			except Exception as e:
-				logger.error(f"Error adding show to blacklist: {e}")
-				await interaction.followup.send(
-					"An error occurred while adding to the blacklist.",
-					ephemeral=True
-				)
-
-		except Exception as e:
-			logger.error(f"Error in BlacklistButton callback: {e}")
-
-def make_blacklist_view(show_id, show_name, user_id):
-	view = View(timeout=3600)  # 1 hour timeout
-	view.add_item(BlacklistButton(show_id, show_name, user_id))
-	return view
-
 async def notify_users_about_new_shows(new_shows):
 	"""Alert the channel, Pushover and users. Returns the IDs delivered."""
 	return await deliver_alerts(
@@ -444,129 +345,6 @@ async def on_resumed():
 # Start the task when the bot is ready
 # logger.info("Starting HouseSeats periodic scraping task...")
 # scraping_task.start()
-
-@bot.slash_command(name="blacklist_add", description="Add a show to your blacklist")
-async def blacklist_add(ctx, show_id: str = discord.Option(description="Show ID to blacklist")):
-	user_id = ctx.author.id
-	try:
-		# CHANGE: Fetch the show name from the all_shows table instead of shows
-		show_name = db.get_houseseats_all_shows_name(show_id)
-		if show_name:
-			db.add_houseseats_user_blacklist(user_id, show_id)
-			await ctx.respond(f"**`{show_name}`** has been added to your blacklist.", ephemeral=True)
-		else:
-			# CHANGE: Updated error message to specify all_shows
-			await ctx.respond("Show ID not found in the all shows list. Please check the ID and try again.", ephemeral=True)
-	except Exception as e:
-		logger.error(f"Error adding show to blacklist: {e}")
-		await ctx.respond("An error occurred while adding to the blacklist.", ephemeral=True)
-
-@bot.slash_command(name="blacklist_remove", description="Remove a show from your blacklist")
-async def blacklist_remove(ctx, show_id: str = discord.Option(description="Show ID to remove from blacklist")):
-	user_id = ctx.author.id
-	try:
-		# Look in the full history, so shows that are no longer listed can be removed too
-		show_name = db.get_houseseats_all_shows_name(show_id)
-		if show_name:
-			db.remove_houseseats_user_blacklist(user_id, show_id)
-			await ctx.respond(f"**`{show_name}`** has been removed from your blacklist.", ephemeral=True)
-		else:
-			await ctx.respond("Show ID not found. Please check the ID and try again.", ephemeral=True)
-	except Exception as e:
-		logger.error(f"Error removing show from blacklist: {e}")
-		await ctx.respond("An error occurred while removing from the blacklist.", ephemeral=True)
-
-@bot.slash_command(name="blacklist_list", description="List all shows in your blacklist")
-async def blacklist_list(ctx):
-	user_id = ctx.author.id
-	try:
-		# Fetch show names based on show_ids from all shows table
-		show_names = db.get_houseseats_user_blacklists_names(user_id)
-		if show_names:
-			await ctx.respond("Your blacklisted shows:\n" + "\n".join(show_names), ephemeral=True)
-		else:
-			await ctx.respond("Your blacklist is empty.", ephemeral=True)
-	except Exception as e:
-		logger.error(f"Error fetching blacklist: {e}")
-		await ctx.respond("An error occurred while fetching your blacklist.", ephemeral=True)
-
-@bot.slash_command(name="houseseats_all_shows", description="List all shows ever seen")
-async def houseseats_all_shows(ctx):
-	try:
-		shows = db.get_houseseats_all_shows()
-		
-		if not shows:
-			await ctx.respond("No shows found in the database.", ephemeral=True)
-			return
-
-		# Create embeds (Discord has a limit of 25 fields per embed)
-		embeds = []
-		current_embed = discord.Embed(title="All Shows History", color=discord.Color.blue())
-		field_count = 0
-		
-		for show in shows:
-			if field_count == 25:  # Start a new embed when we hit the limit
-				embeds.append(current_embed)
-				current_embed = discord.Embed(title="All Shows History (Continued)", color=discord.Color.blue())
-				field_count = 0
-			
-			current_embed.add_field(
-				name=f"{show['name']} (ID: {show['id']})",
-				value="\u200b",  # Zero-width space as value
-				inline=True
-			)
-			field_count += 1
-
-		# Add the last embed if it has any fields
-		if field_count > 0:
-			embeds.append(current_embed)
-
-		# Send all embeds
-		for embed in embeds:
-			await ctx.respond(embed=embed, ephemeral=True)
-
-	except Exception as e:
-		logger.error(f"Error fetching all shows: {e}")
-		await ctx.respond("An error occurred while fetching the shows.", ephemeral=True)
-
-@bot.slash_command(name="current_shows", description="List currently available shows")
-async def current_shows(ctx):
-	try:
-		shows = db.get_houseseats_current_shows()
-		
-		if not shows:
-			await ctx.respond("No current shows available.", ephemeral=True)
-			return
-
-		# Create embeds (Discord has a limit of 25 fields per embed)
-		embeds = []
-		current_embed = discord.Embed(title="Currently Available Shows", color=discord.Color.green())
-		field_count = 0
-		
-		for show in shows:
-			if field_count == 25:  # Start a new embed when we hit the limit
-				embeds.append(current_embed)
-				current_embed = discord.Embed(title="Currently Available Shows (Continued)", color=discord.Color.green())
-				field_count = 0
-			
-			current_embed.add_field(
-				name=f"{show['name']} (ID: {show['id']})",
-				value="\u200b",  # Zero-width space as value
-				inline=True
-			)
-			field_count += 1
-
-		# Add the last embed if it has any fields
-		if field_count > 0:
-			embeds.append(current_embed)
-
-		# Send all embeds
-		for embed in embeds:
-			await ctx.respond(embed=embed, ephemeral=True)
-
-	except Exception as e:
-		logger.error(f"Error fetching current shows: {e}")
-		await ctx.respond("An error occurred while fetching the shows.", ephemeral=True)
 
 # Run the bot
 if __name__ == "__main__":

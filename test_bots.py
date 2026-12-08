@@ -353,7 +353,7 @@ class FillASeatTests(BotTestCase):
 
 class CommonTests(BotTestCase):
     def test_every_scraper_http_call_has_a_timeout(self):
-        for filename in ("house_seats_bot.py", "fill_a_seat_bot.py"):
+        for filename in ("house_seats_bot.py", "fill_a_seat_bot.py", "bot_common.py"):
             tree = ast.parse((ROOT / filename).read_text())
             request_calls = [
                 call for call in ast.walk(tree)
