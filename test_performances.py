@@ -1,0 +1,158 @@
+"""Tests for performance dates: parsing real (trimmed) show pages, the
+rotation that finds new dates, and dates in alerts."""
+
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+
+import discord
+
+import alerts
+from performances import (
+    Performance, PerformanceTracker, date_labels, parse_fillaseat_performances,
+    parse_houseseats_performances, refresh_dates,
+)
+from test_support import FakeTrackingDB
+
+FIXTURES = Path(__file__).parent / "fixtures"
+SITE = "houseseats"
+
+
+def fixture(name):
+    return (FIXTURES / name).read_text()
+
+
+class ParserTests(unittest.TestCase):
+    def test_house_seats_multi_date_page(self):
+        perfs = parse_houseseats_performances(fixture("houseseats_show_multi.html"), today=date(2026, 12, 8))
+        self.assertEqual(len(perfs), 6)
+        self.assertEqual(perfs[0], Performance("204506", datetime(2026, 12, 10, 19, 0), "Thu Dec 10, 7:00 PM"))
+        self.assertEqual(len({p.id for p in perfs}), 6)
+        self.assertTrue(all(p.starts_at for p in perfs))
+
+    def test_house_seats_single_date_page(self):
+        perfs = parse_houseseats_performances(fixture("houseseats_show_single.html"), today=date(2026, 12, 8))
+        self.assertEqual(perfs, [Performance("204698", datetime(2026, 12, 8, 18, 0), "Tue Dec 8, 6:00 PM")])
+
+    def test_house_seats_year_rolls_over_in_december(self):
+        page = fixture("houseseats_show_single.html").replace("Dec 8th", "Jan 3rd")
+        perfs = parse_houseseats_performances(page, today=date(2026, 12, 20))
+        self.assertEqual(perfs[0].starts_at, datetime(2027, 1, 3, 18, 0))
+
+    def test_house_seats_date_without_ticket_menu_is_skipped(self):
+        page = fixture("houseseats_show_single.html").replace("showEventid", "noEvent")
+        self.assertEqual(parse_houseseats_performances(page), [])
+
+    def test_fillaseat_event_page(self):
+        perfs = parse_fillaseat_performances(fixture("fillaseat_event_multi.html"))
+        self.assertEqual([p.id for p in perfs], ["90098", "90099", "90100", "90101"])
+        self.assertEqual(perfs[0].starts_at, datetime(2026, 12, 10, 19, 0))
+        self.assertEqual(perfs[3].label, "Sun Dec 13, 7:00 PM")
+
+    def test_unknown_text_is_kept_as_the_label(self):
+        page = '<a href="event_info.php?pid=1"><div class="time-note">Sometime soon</div>'
+        self.assertEqual(parse_fillaseat_performances(page), [Performance("1", None, "Sometime soon")])
+
+    def test_date_labels_skip_past_sort_and_shorten(self):
+        perfs = [Performance(str(d), datetime(2026, 12, d, 20), f"Dec {d}") for d in (12, 5, 10, 11, 13, 14, 15, 16)]
+        self.assertEqual(date_labels(perfs, limit=3, now=datetime(2026, 12, 9)),
+                         ["Dec 10", "Dec 11", "Dec 12", "+4 more"])
+
+
+def perf(pid, day=20):
+    return Performance(pid, datetime(2099, 12, day, 20, 0), f"Dec {day}")
+
+
+class RefreshDatesTests(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeTrackingDB()
+        for show_id in ("1", "2", "3"):
+            self.db.seed(SITE, show_id)
+        self.tracker = PerformanceTracker(self.db, SITE, "HouseSeats", shows_per_cycle=2)
+        self.pages = {"1": [perf("a")], "2": [perf("b")], "3": [perf("c")]}
+        self.fetched = []
+
+    def fetch(self, show_id):
+        self.fetched.append(show_id)
+        return self.pages.get(show_id)
+
+    def refresh(self, pending=None):
+        return refresh_dates(self.tracker, pending or {}, self.fetch)
+
+    def test_first_check_is_a_silent_baseline(self):
+        alerts_ = self.refresh()
+        self.assertEqual(alerts_, {})
+        self.assertEqual(len(self.fetched), 2)
+        self.assertEqual(self.db.get_pending_performances(SITE), [])
+
+    def test_rotation_covers_every_show_oldest_first(self):
+        self.refresh()
+        self.refresh()
+        self.assertEqual(sorted(set(self.fetched)), ["1", "2", "3"])
+
+    def test_new_date_on_a_checked_show_becomes_an_alert(self):
+        self.refresh()
+        self.refresh()  # every show now has a baseline
+        self.pages["1"] = [perf("a"), perf("a2", day=21)]
+        self.fetched.clear()
+        alerts_ = {}
+        for _ in range(2):  # within two cycles show 1 comes round again
+            alerts_.update(self.refresh())
+        self.assertEqual(list(alerts_), ["1"])
+        self.assertEqual(alerts_["1"]["reason"], "dates")
+        self.assertEqual(alerts_["1"]["performance_ids"], ["a2"])
+        self.assertEqual(alerts_["1"]["dates"], ["Dec 21"])
+
+    def test_alerted_show_gets_its_dates_silently(self):
+        pending = {"3": {"name": "Show 3", "url": "u", "image_url": None, "reason": "new"}}
+        self.refresh(pending)
+        self.assertEqual(pending["3"]["dates"], ["Dec 20"])
+        self.assertEqual(self.db.get_pending_performances(SITE), [])
+        self.assertNotIn("3", self.fetched[1:])  # not fetched again in the same cycle
+
+    def test_logged_out_page_is_skipped_without_marking_checked(self):
+        self.pages = {}
+        self.refresh()
+        self.assertIsNone(self.db.row(SITE, "1").get("dates_checked_at"))
+
+    def test_errors_never_escape(self):
+        def broken(show_id):
+            raise RuntimeError("site down")
+        self.assertEqual(refresh_dates(self.tracker, {}, broken), {})
+        self.db.fail_on = {"get_shows_due_for_date_check", "get_pending_performances"}
+        self.assertEqual(self.refresh(), {})
+
+    def test_past_dates_are_dropped_and_marked(self):
+        self.db.seed_performance(SITE, "old", "1", starts_at="2000-01-01T20:00:00", alert_pending=True)
+        self.assertEqual(self.refresh(), {})
+        self.assertFalse(self.db.performance(SITE, "old")["alert_pending"])
+
+    def test_many_empty_pages_log_a_warning(self):
+        self.pages = {"1": [], "2": [], "3": []}
+        with self.assertLogs("performances", level="WARNING") as logs:
+            for _ in range(5):
+                self.refresh()
+        self.assertTrue(any("layout may have changed" in line for line in logs.output))
+
+
+class DatesInAlertsTests(unittest.TestCase):
+    def test_embed_lists_dates_and_title_marks_new_dates(self):
+        info = {"name": "Carrot Top", "url": "https://x", "reason": "dates", "dates": ["Wed Dec 9, 8:00 PM"]}
+        embed = alerts.alert_embed("898", info, None)
+        self.assertTrue(embed.title.startswith("📅 New dates: Carrot Top"))
+        self.assertEqual(embed.description, "Wed Dec 9, 8:00 PM")
+
+    def test_embed_without_dates_has_no_description(self):
+        embed = alerts.alert_embed("898", {"name": "X", "url": "https://x", "reason": "new"}, None)
+        self.assertIsNone(embed.description)
+
+    def test_digest_counts_date_alerts(self):
+        shows = {"1": {"name": "A", "url": "u", "reason": "new"},
+                 "2": {"name": "B", "url": "u", "reason": "dates", "dates": ["Dec 20"]}}
+        embed = alerts.digest_embed("House Seats", shows, discord.Color.red())
+        self.assertEqual(embed.title, "House Seats: 1 new, 1 with new dates")
+        self.assertIn("Dec 20", embed.fields[1].value)
+
+
+if __name__ == "__main__":
+    unittest.main()

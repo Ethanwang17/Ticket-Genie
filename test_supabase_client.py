@@ -94,5 +94,28 @@ class ShowTrackingMethodsTests(unittest.TestCase):
         self.assertEqual(self.client.executed, [("fillaseat_all_shows", ["select", "eq", "order"])])
 
 
+class PerformanceMethodsTests(unittest.TestCase):
+    def setUp(self):
+        self.db = load_client_module()
+        self.client = self.db.client
+
+    def test_due_shows_are_listed_and_ordered_oldest_check_first(self):
+        self.db.get_shows_due_for_date_check("houseseats", 2)
+        self.assertEqual(self.client.executed, [("houseseats_all_shows", ["select", "eq", "order", "limit"])])
+
+    def test_insert_skips_empty_and_never_overwrites(self):
+        self.db.insert_performances("fillaseat", [])
+        self.assertEqual(self.client.executed, [])
+        self.db.insert_performances("fillaseat", [{"id": "1"}])
+        self.assertEqual(self.client.executed, [("fillaseat_performances", ["upsert"])])
+
+    def test_reads_raise_instead_of_returning_empty(self):
+        self.client.fail_on = {"select"}
+        for call in (lambda: self.db.get_performance_ids("houseseats", "1"),
+                     lambda: self.db.get_pending_performances("fillaseat")):
+            with self.assertRaises(RuntimeError):
+                call()
+
+
 if __name__ == "__main__":
     unittest.main()

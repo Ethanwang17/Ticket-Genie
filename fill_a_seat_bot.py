@@ -16,7 +16,8 @@ from scraper_common import (
 	next_poll_seconds, scrape_hours, page_headers, save_cookies, xhr_headers,
 )
 from show_tracker import ShowTracker
-from alerts import deliver_alerts
+from alerts import deliver_alerts, deliver_and_mark
+from performances import PerformanceTracker, parse_fillaseat_performances, refresh_dates
 from bot_common import BotKit, require_int_env
 
 logging.basicConfig(
@@ -83,6 +84,7 @@ bot = discord.Bot(intents=intents)
 logger.info("Connecting to Supabase database...")
 db = SupabaseDB()
 tracker = ShowTracker(db, "fillaseat", "FillASeat")
+performance_tracker = PerformanceTracker(db, "fillaseat", "FillASeat")
 kit = BotKit(
 	bot, db, site="fillaseat", label="FillASeat", channel_id=DISCORD_CHANNEL_ID,
 	pushover_token_env="FILLASEAT_PUSHOVER_API_TOKEN", command_prefix="fillaseat_",
@@ -214,7 +216,7 @@ async def notify_users_about_new_shows(new_shows):
 		bot, "FillASeat", new_shows,
 		send_channel=send_discord_message,
 		send_pushover=send_pushover_notification,
-		pushover_title=lambda info: "🔁 Fill A Seat: show is back" if info.get("reason") == "back" else "🎟️ Fill A Seat Alert",
+		pushover_title=lambda info: {"back": "🔁 Fill A Seat: show is back", "dates": "📅 Fill A Seat: new dates"}.get(info.get("reason"), "🎟️ Fill A Seat Alert"),
 		blacklists_for=db.get_fillaseat_user_blacklists_for_shows,
 		make_view=make_blacklist_view,
 		image_ok=image_is_available,
@@ -261,6 +263,20 @@ def fetch_events_logging_in_if_needed():
 	time.sleep(random.uniform(2, 5))
 	return fetch_events(session, headers)
 
+def fetch_show_performances(show_id):
+	"""Blocking. The event's dates from its page, or None if the site sent the
+	login form (the main fetch handles logging in)."""
+	time.sleep(random.uniform(1, 2))
+	response = session.get(
+		f"https://www.fillaseatlasvegas.com/account/event_info.php?eid={show_id}",
+		headers=headers,
+		timeout=HTTP_TIMEOUT,
+	)
+	response.raise_for_status()
+	if 'type="password"' in response.text.lower():
+		return None
+	return parse_fillaseat_performances(response.text)
+
 def scrape_fillaseat():
 	"""One scrape cycle. Blocking (HTTP and database calls), so it runs in a
 	worker thread. Returns (pending_alerts, warning): the alerts still to be
@@ -304,25 +320,22 @@ async def run_fillaseat_cycle():
 		if recovered:
 			await send_discord_message(recovered)
 
-	if not pending:
+	# Best effort: dates for these alerts, and a couple of show pages for new dates
+	date_alerts = await asyncio.to_thread(refresh_dates, performance_tracker, pending, fetch_show_performances)
+
+	if not pending and not date_alerts:
 		logger.info("No new shows found in this cycle")
 		return
-	# Small delay to allow new images to become available
-	await asyncio.sleep(5)
-	try:
-		delivered = await notify_users_about_new_shows(pending)
-	except Exception as e:
-		# Nothing is marked as sent, so the alerts go out again next cycle
-		logger.error(f"Failed to send FillASeat alerts: {e}", exc_info=True)
-		message = failure_alerts.failure(f"sending alerts failed: {e}")
-		if message:
-			await send_discord_message(message_text=message)
-		return
-	try:
-		await asyncio.to_thread(tracker.mark_alerted, delivered)
-	except Exception as e:
-		# The alerts stay pending and go out again next cycle
-		logger.error(f"Failed to mark FillASeat alerts as sent: {e}", exc_info=True)
+	common = dict(failure_alerts=failure_alerts, send_message=send_discord_message)
+	if pending:
+		# Small delay to allow new images to become available
+		await asyncio.sleep(5)
+		await deliver_and_mark("FillASeat", pending, notify=notify_users_about_new_shows, mark=tracker.mark_alerted, **common)
+	if date_alerts:
+		def mark_dates(delivered):
+			performance_tracker.mark_alerted(
+				[pid for show_id in delivered for pid in date_alerts[show_id]["performance_ids"]])
+		await deliver_and_mark("FillASeat date", date_alerts, notify=notify_users_about_new_shows, mark=mark_dates, **common)
 
 async def fillaseat_task_iteration():
 	# Pick a fresh random wait before the next cycle

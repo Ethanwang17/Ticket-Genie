@@ -107,6 +107,7 @@ class HouseSeatsTests(BotTestCase):
         h.session = None
         h.db = FakeTrackingDB()
         h.tracker = ShowTracker(h.db, "houseseats", "HouseSeats")
+        h.performance_tracker = h.PerformanceTracker(h.db, "houseseats", "HouseSeats")
         h.login_backoff = h.LoginBackoff("HouseSeats")
         h.failure_alerts = h.FailureAlerts("HouseSeats")
         h.HOUSESEATS_COOKIES_PATH = os.path.join(self.tmp.name, "cookies.json")
@@ -115,6 +116,10 @@ class HouseSeatsTests(BotTestCase):
         h.houseseats_page_size = 100
         self.notified, self.messages = [], []
         self.deliver = True
+        # Date checks have their own tests; here they would use up the scripted replies
+        no_dates = patch.object(h, "refresh_dates", return_value={})
+        no_dates.start()
+        self.addCleanup(no_dates.stop)
 
     def seed(self, *ids):
         for show_id in ids:
@@ -283,6 +288,25 @@ class HouseSeatsTests(BotTestCase):
         self.assertFalse(beats[0][0])
         self.assertIn("unexpected", beats[0][1])
 
+    def test_date_alerts_are_sent_and_their_performances_marked(self):
+        self.seed(101, 102)
+        self.house.db.seed_performance("houseseats", "5001", "101", alert_pending=True)
+        date_alert = {"101": {"name": "Show 101", "url": "u", "image_url": None, "reason": "dates",
+                              "dates": ["Fri Dec 18, 8:00 PM"], "performance_ids": ["5001"]}}
+        with patch.object(self.house, "refresh_dates", return_value=date_alert):
+            self.run_cycles([ScriptedSession(gets=[SHOWS_PAGE])], 1)
+        self.assertEqual(self.notified, [{"101"}])
+        self.assertFalse(self.house.db.performance("houseseats", "5001")["alert_pending"])
+
+    def test_show_page_fetch_parses_dates_and_skips_login_pages(self):
+        page = FakeResponse((ROOT / "fixtures" / "houseseats_show_multi.html").read_text())
+        session = ScriptedSession(gets=[page, LOGIN_FORM])
+        with patch.object(self.house, "get_session", return_value=session):
+            self.assertEqual(len(self.house.fetch_show_performances("8919")), 6)
+            self.assertIsNone(self.house.fetch_show_performances("8919"))
+        self.assertIn("showid=8919", session.urls[0])
+        self.assertEqual(session.timeouts, [self.house.HTTP_TIMEOUT] * 2)
+
     # --- Failure messages ---
 
     def test_repeated_failures_alert_once_then_report_recovery(self):
@@ -306,6 +330,7 @@ class FillASeatTests(BotTestCase):
         f = self.fill
         f.db = FakeTrackingDB()
         f.tracker = ShowTracker(f.db, "fillaseat", "FillASeat")
+        f.performance_tracker = f.PerformanceTracker(f.db, "fillaseat", "FillASeat")
         f.login_backoff = f.LoginBackoff("FillASeat")
         f.COOKIES_PATH = os.path.join(self.tmp.name, "fill_cookies.json")
         self.logins = []

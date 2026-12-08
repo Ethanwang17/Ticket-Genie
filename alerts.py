@@ -7,6 +7,9 @@ anything back.
 
 More than DIGEST_THRESHOLD alerts at once (a first run, or a big drop of new
 shows) are sent as one digest instead of one message per show.
+
+An alert's info has a 'reason': 'new', 'back' or 'dates' (an already listed
+show added dates), and optionally 'dates', a list of date labels to show.
 """
 
 import asyncio
@@ -21,19 +24,39 @@ DIGEST_THRESHOLD = 10
 EMBED_FIELD_LIMIT = 25
 
 
+TITLE_PREFIXES = {"back": "🔁 Back: ", "dates": "📅 New dates: "}
+
+
 def alert_title(show_id, info):
-	prefix = "🔁 Back: " if info.get("reason") == "back" else ""
+	prefix = TITLE_PREFIXES.get(info.get("reason"), "")
 	return f"{prefix}{info['name']} (Show ID: {show_id})"[:256]
 
 
+def dates_text(info, separator="\n"):
+	"""The show's dates for an alert, if it has any ('dates' list of labels)."""
+	return separator.join(info.get("dates") or [])
+
+
+def alert_embed(show_id, info, image, color=None):
+	embed = discord.Embed(
+		title=alert_title(show_id, info), url=info["url"],
+		description=dates_text(info)[:4000] or None, color=color,
+	)
+	if image:
+		embed.set_image(url=image)
+	return embed
+
+
 def digest_embed(label, shows, color):
-	new = sum(1 for info in shows.values() if info.get("reason") != "back")
-	back = len(shows) - new
-	parts = [f"{new} new" if new else "", f"{back} back" if back else ""]
-	embed = discord.Embed(title=f"{label}: {', '.join(p for p in parts if p)}", color=color)
+	reasons = [info.get("reason") for info in shows.values()]
+	counts = [(reasons.count("new"), "new"), (reasons.count("back"), "back"), (reasons.count("dates"), "with new dates")]
+	parts = [f"{n} {word}" for n, word in counts if n]
+	embed = discord.Embed(title=f"{label}: {', '.join(parts) or f'{len(shows)} alerts'}", color=color)
 	items = list(shows.items())
 	for show_id, info in items[:EMBED_FIELD_LIMIT]:
-		embed.add_field(name=alert_title(show_id, info), value=f"[Open]({info['url']})", inline=False)
+		dates = dates_text(info, ", ")
+		value = f"[Open]({info['url']})" + (f" · {dates}" if dates else "")
+		embed.add_field(name=alert_title(show_id, info), value=value[:1024], inline=False)
 	if len(items) > EMBED_FIELD_LIMIT:
 		embed.set_footer(text=f"…and {len(items) - EMBED_FIELD_LIMIT} more")
 	return embed
@@ -116,12 +139,11 @@ async def deliver_alerts(bot, label, shows, *, send_channel, send_pushover, push
 				image = None
 		images[show_id] = image
 
-		embed = discord.Embed(title=alert_title(show_id, info), url=info["url"], color=discord.Color.red())
-		if image:
-			embed.set_image(url=image)
-		channel_ok = await send_channel(embeds=[embed])
+		channel_ok = await send_channel(embeds=[alert_embed(show_id, info, image, discord.Color.red())])
+		dates = dates_text(info)
 		pushover_ok = await asyncio.to_thread(
-			send_pushover, message=info["name"], title=pushover_title(info), url=info["url"], image_url=image,
+			send_pushover, message=info["name"] + (f"\n{dates}" if dates else ""),
+			title=pushover_title(info), url=info["url"], image_url=image,
 		)
 		if channel_ok or pushover_ok:
 			delivered.add(show_id)
@@ -141,9 +163,7 @@ async def deliver_alerts(bot, label, shows, *, send_channel, send_pushover, push
 			if show_id in blocked:
 				continue
 			info = shows[show_id]
-			embed = discord.Embed(title=alert_title(show_id, info), url=info["url"])
-			if images[show_id]:
-				embed.set_image(url=images[show_id])
+			embed = alert_embed(show_id, info, images[show_id])
 			await _send_dm(user, embed, make_view(show_id, info["name"], user.id))
 			await asyncio.sleep(1)
 	return delivered
@@ -166,3 +186,20 @@ async def _send_digest(bot, label, shows, send_channel, send_pushover, pushover_
 			await _send_dm(user, digest_embed(label, theirs, discord.Color.blurple()))
 			await asyncio.sleep(1)
 	return set(shows)
+
+
+async def deliver_and_mark(label, alerts, *, notify, mark, failure_alerts, send_message):
+	"""Send alerts with notify(alerts) -> delivered IDs, then mark(delivered)
+	in a worker thread. A failure leaves them pending for the next cycle."""
+	try:
+		delivered = await notify(alerts)
+	except Exception as e:
+		logger.error(f"Failed to send {label} alerts: {e}", exc_info=True)
+		message = failure_alerts.failure(f"sending alerts failed: {e}")
+		if message:
+			await send_message(message_text=message)
+		return
+	try:
+		await asyncio.to_thread(mark, delivered)
+	except Exception as e:
+		logger.error(f"Failed to mark {label} alerts as sent: {e}", exc_info=True)

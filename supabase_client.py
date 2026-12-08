@@ -76,6 +76,43 @@ class SupabaseDB:
              .update({'alert_pending': False, 'last_alerted_at': alerted_at})
              .in_('id', show_ids).execute())
 
+    # Performance dates (see migrations/002_performances.sql); these raise too.
+    def get_shows_due_for_date_check(self, site: str, limit: int) -> List[Dict]:
+        """Listed shows whose dates were checked longest ago, never-checked first."""
+        response = (self.client.table(f'{site}_all_shows')
+                    .select('id, name, url, image_url, dates_checked_at')
+                    .eq('status', 'listed')
+                    .order('dates_checked_at', nullsfirst=True)
+                    .limit(limit).execute())
+        return response.data
+
+    def get_performance_ids(self, site: str, show_id: str) -> set:
+        response = (self.client.table(f'{site}_performances')
+                    .select('id').eq('show_id', show_id).execute())
+        return {row['id'] for row in response.data}
+
+    def insert_performances(self, site: str, rows: List[Dict]):
+        """Insert new performances; ones already stored are left as they are."""
+        if rows:
+            (self.client.table(f'{site}_performances')
+             .upsert(rows, on_conflict='id', ignore_duplicates=True).execute())
+
+    def set_dates_checked(self, site: str, show_id: str, checked_at: str):
+        (self.client.table(f'{site}_all_shows')
+         .update({'dates_checked_at': checked_at}).eq('id', show_id).execute())
+
+    def get_pending_performances(self, site: str) -> List[Dict]:
+        response = (self.client.table(f'{site}_performances')
+                    .select('id, show_id, starts_at, label').eq('alert_pending', True).execute())
+        return response.data
+
+    def mark_performances_alerted(self, site: str, performance_ids, alerted_at: str):
+        performance_ids = list(performance_ids)
+        if performance_ids:
+            (self.client.table(f'{site}_performances')
+             .update({'alert_pending': False, 'last_alerted_at': alerted_at})
+             .in_('id', performance_ids).execute())
+
     # ------------------------------------------------------------------
     # Slash-command helpers: these log errors and return empty results.
     # ------------------------------------------------------------------

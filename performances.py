@@ -1,0 +1,251 @@
+"""Performance dates: parsing them from show pages, and alerting when a show
+that is already listed adds new dates.
+
+Both sites list a show's performances on its own page, each with its own ID
+(House Seats showEventid, FillASeat pid), but not on the list the bots poll.
+So the bots check a couple of show pages per cycle, oldest-checked first, and
+a full pass takes about an hour (see migrations/002_performances.sql).
+
+- A show's first check records its dates silently (a baseline), so turning
+  this on, or a restart, never announces dates that were already there.
+- After that, a performance ID not seen before is a new date and is alerted,
+  grouped per show.
+- When a show itself is alerted as new or back, its page is fetched once and
+  its dates go into that alert; they are recorded silently.
+- House Seats only shows a ticket menu (and so an ID) for bookable
+  performances, so a sold-out date that gets seats again also appears as new.
+"""
+
+import logging
+import re
+from collections import namedtuple
+from datetime import date, datetime, timezone
+
+import pytz
+
+logger = logging.getLogger(__name__)
+
+# Show times on both sites are Las Vegas local time, stored without a zone
+PACIFIC = pytz.timezone("America/Los_Angeles")
+
+
+def pacific_now():
+	return datetime.now(PACIFIC).replace(tzinfo=None)
+
+Performance = namedtuple("Performance", "id starts_at label")
+
+DATES_PER_ALERT = 6
+
+
+def _label(moment):
+	"""'Thu Dec 10, 7:00 PM'"""
+	hour = moment.strftime("%I").lstrip("0")
+	return f"{moment:%a %b} {moment.day}, {hour}:{moment:%M %p}"
+
+
+# --- House Seats ---
+
+_HS_PANEL = re.compile(
+	r'<div class="panel-heading">\s*(\w+)\s*</div>\s*'
+	r'<div class="panel-body"><h4>([^<]*)</h4></div>\s*'
+	r'<div class="panel-footer">([^<]*)</div>'
+)
+
+
+def _houseseats_datetime(day_text, time_text, today):
+	"""'Dec 10th' + '7:00pm PST' -> datetime. The page leaves out the year: use
+	this year, or next year if that would put it well in the past (a January
+	date seen in December)."""
+	match = re.match(r"([A-Za-z]{3})\w*\s+(\d{1,2})", day_text.strip())
+	clock = re.match(r"(\d{1,2}:\d{2}\s*[ap]m)", time_text.strip(), re.I)
+	if not match or not clock:
+		return None
+	month_day = datetime.strptime(f"{match.group(1)} {match.group(2)}", "%b %d")
+	when = datetime.strptime(clock.group(1).replace(" ", "").lower(), "%I:%M%p")
+	year = today.year
+	if date(year, month_day.month, month_day.day) < date.fromordinal(today.toordinal() - 60):
+		year += 1
+	return datetime(year, month_day.month, month_day.day, when.hour, when.minute)
+
+
+def parse_houseseats_performances(page, today=None):
+	"""Performances on a House Seats show page. Only dates with a ticket menu
+	(so with a showEventid) are returned."""
+	today = today or pacific_now().date()
+	panels = list(_HS_PANEL.finditer(page))
+	performances = []
+	for i, panel in enumerate(panels):
+		end = panels[i + 1].start() if i + 1 < len(panels) else len(page)
+		event = re.search(r"showEventid=(\d+)", page[panel.end():end])
+		if not event:
+			continue
+		weekday, day_text, time_text = panel.groups()
+		starts_at = _houseseats_datetime(day_text, time_text, today)
+		label = _label(starts_at) if starts_at else f"{weekday} {day_text.strip()}, {time_text.strip()}"
+		performances.append(Performance(event.group(1), starts_at, label))
+	return performances
+
+
+# --- FillASeat ---
+
+_FS_PERFORMANCE = re.compile(
+	r'event_info\.php\?pid=(\d+)".*?<div class="time-note">([^<]*)</div>', re.S
+)
+
+
+def parse_fillaseat_performances(page):
+	"""Performances on a FillASeat event page ('Thursday December 10, 2026 @ 07:00 PM')."""
+	performances = []
+	for pid, text in _FS_PERFORMANCE.findall(page):
+		try:
+			starts_at = datetime.strptime(text.strip(), "%A %B %d, %Y @ %I:%M %p")
+			label = _label(starts_at)
+		except ValueError:
+			starts_at, label = None, text.strip()
+		performances.append(Performance(pid, starts_at, label))
+	return performances
+
+
+def date_labels(performances, limit=DATES_PER_ALERT, now=None):
+	"""Labels of upcoming performances in date order, with '+N more' if long."""
+	now = now or pacific_now()
+	upcoming = sorted(
+		(p for p in performances if p.starts_at is None or p.starts_at >= now),
+		key=lambda p: (p.starts_at is None, p.starts_at or datetime.max),
+	)
+	labels = [p.label for p in upcoming[:limit]]
+	if len(upcoming) > limit:
+		labels.append(f"+{len(upcoming) - limit} more")
+	return labels
+
+
+class PerformanceTracker:
+	"""Records performances per show and finds new dates to alert. All
+	database calls raise on error; callers treat date checks as best effort."""
+
+	def __init__(self, db, site, label, shows_per_cycle=2):
+		self.db = db
+		self.site = site
+		self.label = label
+		self.shows_per_cycle = shows_per_cycle
+
+	def shows_due(self, exclude=()):
+		"""Listed shows whose dates were checked longest ago (never-checked first)."""
+		exclude = set(exclude)
+		rows = self.db.get_shows_due_for_date_check(self.site, self.shows_per_cycle + len(exclude))
+		return [row for row in rows if row["id"] not in exclude][:self.shows_per_cycle]
+
+	def record(self, show_id, performances, alert_new, now=None):
+		"""Store a show's performances. New ones are marked for an alert only if
+		alert_new (the show had been checked before). Returns the new ones."""
+		now = now or datetime.now(timezone.utc)
+		known = self.db.get_performance_ids(self.site, show_id)
+		new = [p for p in performances if p.id not in known]
+		if new:
+			self.db.insert_performances(self.site, [
+				{
+					"id": p.id, "show_id": show_id,
+					"starts_at": p.starts_at.isoformat() if p.starts_at else None,
+					"label": p.label, "alert_pending": bool(alert_new),
+				}
+				for p in new
+			])
+			if alert_new:
+				logger.info(f"{self.label}: show {show_id} has {len(new)} new date(s)")
+		self.db.set_dates_checked(self.site, show_id, now.isoformat())
+		return new
+
+	def pending_alerts(self, now=None):
+		"""New-date alerts not yet delivered, grouped per show:
+		{show_id: {name, url, image_url, reason: 'dates', dates, performance_ids}}.
+		Dates already in the past are dropped (and returned for marking)."""
+		now = now or pacific_now()
+		rows = self.db.get_pending_performances(self.site)
+		if not rows:
+			return {}, []
+		shows = self.db.get_shows(self.site, {row["show_id"] for row in rows})
+		grouped, stale = {}, []
+		for row in rows:
+			starts_at = datetime.fromisoformat(row["starts_at"]) if row.get("starts_at") else None
+			if starts_at and starts_at.replace(tzinfo=None) < now:
+				stale.append(row["id"])
+				continue
+			show = shows.get(row["show_id"])
+			if show is None:
+				stale.append(row["id"])
+				continue
+			entry = grouped.setdefault(row["show_id"], {
+				"name": show["name"], "url": show["url"], "image_url": show["image_url"],
+				"reason": "dates", "_performances": [], "performance_ids": [],
+			})
+			entry["_performances"].append(Performance(row["id"], starts_at and starts_at.replace(tzinfo=None), row["label"]))
+			entry["performance_ids"].append(row["id"])
+		for entry in grouped.values():
+			entry["dates"] = date_labels(entry.pop("_performances"), now=now)
+		return grouped, stale
+
+	def mark_alerted(self, performance_ids, now=None):
+		now = now or datetime.now(timezone.utc)
+		self.db.mark_performances_alerted(self.site, list(performance_ids), now.isoformat())
+
+
+EMPTY_PAGES_WARNING = 10
+
+
+def refresh_dates(tracker, pending, fetch_performances, max_alert_fetches=10):
+	"""Best-effort date work for one cycle; never raises. Blocking, so run it
+	in a worker thread.
+
+	- Fetch the page of each show about to be alerted (if there aren't too
+	  many) and put its dates into that alert, recording them silently.
+	- Check the dates of the next shows in the rotation; new ones become
+	  pending date alerts (except on a show's first check).
+
+	fetch_performances(show_id) returns a list of Performance, or None when the
+	page couldn't be read as a member page (then the show is skipped).
+	Returns the pending date alerts, as PerformanceTracker.pending_alerts does.
+	"""
+	def check(show_id, alert_new):
+		performances = fetch_performances(show_id)
+		if performances is None:
+			return None
+		if performances:
+			tracker.empty_pages = 0
+		else:
+			tracker.empty_pages = getattr(tracker, "empty_pages", 0) + 1
+			if tracker.empty_pages == EMPTY_PAGES_WARNING:
+				logger.warning(
+					f"{tracker.label}: the last {EMPTY_PAGES_WARNING} show pages had no dates; "
+					"the page layout may have changed"
+				)
+		tracker.record(show_id, performances, alert_new=alert_new)
+		return performances
+
+	if pending and len(pending) <= max_alert_fetches:
+		for show_id, info in pending.items():
+			try:
+				performances = check(show_id, alert_new=False)
+				if performances:
+					info["dates"] = date_labels(performances)
+			except Exception as e:
+				logger.warning(f"{tracker.label}: could not get dates for show {show_id}: {e}")
+
+	try:
+		due = tracker.shows_due(exclude=pending or ())
+	except Exception as e:
+		logger.warning(f"{tracker.label}: could not pick shows for a date check: {e}")
+		due = []
+	for show in due:
+		try:
+			check(show["id"], alert_new=show.get("dates_checked_at") is not None)
+		except Exception as e:
+			logger.warning(f"{tracker.label}: date check failed for show {show['id']}: {e}")
+
+	try:
+		alerts, stale = tracker.pending_alerts()
+		if stale:
+			tracker.mark_alerted(stale)
+		return alerts
+	except Exception as e:
+		logger.warning(f"{tracker.label}: could not read pending date alerts: {e}")
+		return {}
