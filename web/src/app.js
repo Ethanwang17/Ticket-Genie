@@ -5,13 +5,11 @@ export const SITE_LABELS = { houseseats: 'House Seats', fillaseat: 'Fill A Seat'
 const SITE_ORDER = ['houseseats', 'fillaseat'];
 
 const NOTICES = {
-  expired: { tone: 'error', text: 'That sign-in link has expired or was already used. Send yourself a new one.' },
-  link_error: { tone: 'error', text: "That sign-in link didn't work. Send yourself a new one." },
+  callback_error: { tone: 'error', text: "Pocket ID sign-in didn't complete. Try again." },
   session_expired: { tone: 'info', text: 'Your session ended. Sign in again.' },
   signed_out: { tone: 'info', text: "You're signed out." },
-  rate_limited: { tone: 'error', text: 'Too many sign-in links requested. Wait a minute, then try again.' },
-  invalid_email: { tone: 'error', text: 'Enter a valid email address.' },
-  unavailable: { tone: 'error', text: "Couldn't send the link. Check your connection and try again." },
+  rate_limited: { tone: 'error', text: 'Too many sign-in attempts. Wait a minute, then try again.' },
+  unavailable: { tone: 'error', text: "Couldn't open Pocket ID. Check your connection and try again." },
 };
 
 export function groupMutes(rows) {
@@ -50,9 +48,8 @@ function h(tag, props = {}, ...children) {
 
 const rowKey = (row) => `${row.site}\u0000${row.show_id}`;
 
-// `sentExtras` lets mock mode add local-only links without shipping them in live builds.
 export function createApp({
-  root, client, config, location = window.location, history = window.history, sentExtras = null,
+  root, client, config, location = window.location, history = window.history,
 }) {
   let state = { view: 'booting' };
   let lastView = null;
@@ -77,8 +74,6 @@ export function createApp({
         return h('section', { class: 'card center' }, h('p', { class: 'muted' }, 'Loading…'));
       case 'signin':
         return renderSignIn();
-      case 'sent':
-        return renderSent();
       case 'mutes':
         return renderMutes();
       default:
@@ -93,34 +88,12 @@ export function createApp({
   }
 
   function renderSignIn() {
-    const input = h('input', {
-      id: 'email', type: 'email', name: 'email', autocomplete: 'email', inputmode: 'email',
-      required: true, value: state.email || '', disabled: state.sending,
-      oninput: (e) => { state.email = e.target.value; },
-    });
     return h('section', { class: 'card' },
       h('h1', { tabindex: '-1' }, 'Sign in'),
-      h('p', { class: 'muted' }, "We'll email you a sign-in link. Use the address your invite was sent to."),
+      h('p', { class: 'muted' }, 'Use your Pocket ID passkey to manage muted shows.'),
       notice(state.notice),
-      h('form', { onsubmit: onSignIn, novalidate: true },
-        h('label', { for: 'email' }, 'Email'),
-        input,
-        h('button', { type: 'submit', class: 'primary', disabled: state.sending },
-          state.sending ? 'Sending…' : 'Email me a sign-in link')));
-  }
-
-  function renderSent() {
-    return h('section', { class: 'card' },
-      h('h1', { tabindex: '-1' }, 'Check your email'),
-      h('p', {}, 'If ', h('strong', {}, state.email), ' is invited, it will receive a sign-in link. Open the link on this device.'),
-      h('p', { class: 'muted' }, 'The link works once and expires after a short time.'),
-      notice(state.notice),
-      h('div', { class: 'actions' },
-        h('button', { type: 'button', class: 'secondary', disabled: state.sending, onclick: () => sendLink() },
-          state.sending ? 'Sending…' : 'Send another link'),
-        h('button', { type: 'button', class: 'link', onclick: () => set({ view: 'signin', notice: null }) },
-          'Use a different email')),
-      sentExtras ? sentExtras() : null);
+      h('button', { type: 'button', class: 'primary signin', disabled: state.signingIn, onclick: onSignIn },
+        state.signingIn ? 'Opening Pocket ID…' : 'Sign in with Pocket ID'));
   }
 
   function renderMutes() {
@@ -178,32 +151,18 @@ export function createApp({
       }, pending ? 'Unmuting…' : 'Unmute'));
   }
 
-  async function onSignIn(event) {
-    event.preventDefault();
-    const email = (state.email || '').trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      set({ notice: 'invalid_email' });
-      return;
-    }
-    state.email = email;
-    await sendLink();
-  }
-
-  async function sendLink() {
-    const fromView = state.view;
-    set({ sending: true });
-    let error;
+  async function onSignIn() {
+    set({ signingIn: true, notice: null });
     try {
-      ({ error } = await client.auth.signInWithOtp({
-        email: state.email,
-        options: { shouldCreateUser: false, emailRedirectTo: config.redirectUrl },
-      }));
-    } catch (thrown) {
-      error = thrown;
+      const { error } = await client.auth.signInWithOAuth({
+        provider: 'custom:pocket-id',
+        options: { redirectTo: config.redirectUrl },
+      });
+      if (!error) return; // Supabase JS redirects to the provider.
+      set({ signingIn: false, notice: classifySignInError(error) });
+    } catch (error) {
+      set({ signingIn: false, notice: classifySignInError(error) });
     }
-    const notice = error ? classifySignInError(error) : null;
-    if (notice && notice !== 'not_invited') set({ sending: false, view: fromView, notice });
-    else set({ sending: false, view: 'sent', notice: null });
   }
 
   async function rpc(name, args) {
@@ -262,7 +221,7 @@ export function createApp({
   }
 
   function showSignIn(noticeKey = null) {
-    set({ view: 'signin', notice: noticeKey, sending: false, signingOut: false, userEmail: null });
+    set({ view: 'signin', notice: noticeKey, signingIn: false, status: null, signingOut: false, userEmail: null });
   }
 
   function showMutes(session) {
@@ -281,16 +240,18 @@ export function createApp({
   async function start() {
     render();
     const callback = parseAuthCallback(location);
+    if (callback.error || callback.hasCredentials) cleanAuthUrl(location, history);
     let session = null;
     let sessionError = null;
     try {
-      const result = await client.auth.getSession();
+      const result = callback.code && !callback.error
+        ? await client.auth.exchangeCodeForSession(callback.code)
+        : await client.auth.getSession();
       session = result.data?.session || null;
       sessionError = result.error || null;
     } catch (thrown) {
       sessionError = thrown;
     }
-    if (callback.error || callback.hasTokens || sessionError) cleanAuthUrl(location, history);
 
     client.auth.onAuthStateChange((event, next) => {
       // Defer work: Supabase warns against awaiting client calls inside this callback.
@@ -301,8 +262,8 @@ export function createApp({
     });
 
     if (session) return showMutes(session);
-    if (callback.error) return showSignIn(callback.error);
-    if (sessionError || callback.hasTokens) return showSignIn('link_error');
+    if (callback.error || callback.hasCredentials) return showSignIn('callback_error');
+    if (sessionError) return showSignIn('unavailable');
     return showSignIn();
   }
 

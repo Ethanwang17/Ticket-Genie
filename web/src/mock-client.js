@@ -5,9 +5,6 @@
 // Scenarios: default, empty, flaky (first list fails), down (list always
 // fails), denied (inactive recipient), unmute-error (first unmute fails),
 // expired-session (list returns a JWT error), slow.
-// Sign-in: an email containing "uninvited" is rejected like an account that
-// does not exist; "ratelimit" returns a 429.
-
 const SESSION_KEY = 'tg-mock-session';
 
 export function syntheticMutes() {
@@ -45,26 +42,31 @@ export function createMockClient({ scenario = 'default', storage, location, dela
   const auth = {
     async getSession() {
       await wait();
-      if (location && /(^#|&)mock_token=/.test(location.hash)) {
-        writeSession({ access_token: 'synthetic', user: { email: storage?.getItem('tg-mock-email') || 'invitee@example.test' } });
-      }
       return { data: { session: readSession() }, error: null };
+    },
+    async exchangeCodeForSession(code) {
+      await wait();
+      if (code !== 'mock-pocket-id') return { data: { session: null }, error: new Error('Invalid test code') };
+      const session = { user: { email: 'invitee@example.test' } };
+      writeSession(session);
+      return { data: { session }, error: null };
     },
     onAuthStateChange(fn) {
       listeners.add(fn);
       return { data: { subscription: { unsubscribe: () => listeners.delete(fn) } } };
     },
-    async signInWithOtp({ email, options }) {
+    async signInWithOAuth({ provider, options }) {
       await wait();
-      if (options?.shouldCreateUser !== false) throw new Error('mock requires shouldCreateUser: false');
-      if (/ratelimit/i.test(email)) {
-        return { data: {}, error: { status: 429, code: 'over_email_send_rate_limit', message: 'email rate limit exceeded' } };
+      if (provider !== 'custom:pocket-id') throw new Error('mock requires Pocket ID');
+      if (scenario === 'signin-error') {
+        return { data: {}, error: new Error('Synthetic sign-in failure') };
       }
-      if (/uninvited/i.test(email)) {
-        return { data: {}, error: { status: 422, code: 'otp_disabled', message: 'Signups not allowed for otp' } };
-      }
-      try { storage?.setItem('tg-mock-email', email); } catch { /* ignore */ }
-      return { data: {}, error: null };
+      const redirect = new URL(options.redirectTo);
+      if (scenario !== 'default') redirect.searchParams.set('scenario', scenario);
+      if (scenario === 'cancelled') redirect.searchParams.set('error', 'access_denied');
+      else redirect.searchParams.set('code', 'mock-pocket-id');
+      location?.assign?.(redirect.href);
+      return { data: { provider, url: redirect.href }, error: null };
     },
     async signOut() {
       writeSession(null);
@@ -98,18 +100,4 @@ export function createMockClient({ scenario = 'default', storage, location, dela
   }
 
   return { auth, rpc };
-}
-
-// Shown on the "Check your email" screen in mock mode in place of a real email.
-export function renderMockLinks() {
-  const box = document.createElement('div');
-  box.className = 'mock-links';
-  const note = Object.assign(document.createElement('p'), { className: 'muted', textContent: 'Mock mode: no email is sent.' });
-  const ok = Object.assign(document.createElement('a'), { href: '#mock_token=synthetic', textContent: 'Open synthetic magic link' });
-  const expired = Object.assign(document.createElement('a'), {
-    href: '#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired',
-    textContent: 'Open expired link',
-  });
-  box.append(note, ok, expired);
-  return box;
 }

@@ -1,5 +1,7 @@
 // Reads build-time settings. The browser may only ever hold a publishable key.
 
+export const PRODUCTION_URL = 'https://ticketgenie.ethanw.dev/';
+
 export class ConfigError extends Error {}
 
 export function readConfig(env, location) {
@@ -18,8 +20,19 @@ export function readConfig(env, location) {
     // Secret keys and legacy service_role JWTs must never ship to a browser.
     throw new ConfigError('VITE_SUPABASE_PUBLISHABLE_KEY must be a Supabase publishable key (sb_publishable_...).');
   }
-  const redirectUrl = (env.VITE_AUTH_REDIRECT_URL || '').trim() || defaultRedirect(location);
-  return { mode: 'live', url, key, redirectUrl };
+  const redirectUrl = (env.VITE_AUTH_REDIRECT_URL || '').trim() || PRODUCTION_URL;
+  let callback;
+  try {
+    callback = new URL(redirectUrl);
+  } catch {
+    throw new ConfigError('VITE_AUTH_REDIRECT_URL must be an absolute URL.');
+  }
+  const loopback = callback.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(callback.hostname);
+  if ((!loopback && callback.protocol !== 'https:') || callback.username || callback.password ||
+      callback.search || callback.hash || (location.origin && callback.origin !== location.origin)) {
+    throw new ConfigError('The Auth redirect must be a same-origin HTTPS URL or a local development URL.');
+  }
+  return { mode: 'live', url, key, redirectUrl: callback.href };
 }
 
 function defaultRedirect(location) {

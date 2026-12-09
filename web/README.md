@@ -1,52 +1,40 @@
 # Ticket Genie mute website
 
-A small static site where invited recipients sign in with an email magic link, see their muted shows grouped by ticket site, and unmute them. It follows the v1 contract in [PLAN.md](../PLAN.md#website-and-auth): `list_my_mutes()` and `unmute_my_show(p_site, p_show_id)`.
+Invited recipients sign in with a Pocket ID passkey, see their muted shows grouped by ticket site, and unmute them. The site uses the existing Supabase `list_my_mutes()` and `unmute_my_show(p_site, p_show_id)` RPCs.
 
-Built with Vite, vanilla JavaScript and `@supabase/supabase-js`. Use Node 24.15 or a later Node 24 release.
+Use Node 24.15 or a later Node 24 release.
 
-## Local development with synthetic data
+## Local development
 
 ```sh
 cd web
-npm install
-npm run dev:mock      # http://localhost:5173, no network calls, no email sent
-npm test              # unit and flow tests (Vitest + jsdom)
+npm ci
+npm run dev:mock
+npm test
 ```
 
-Mock mode (`.env.mock`) swaps in `src/mock-client.js`. After requesting a link, the "Check your email" screen shows **Open synthetic magic link** and **Open expired link**. Pick a scenario with `?scenario=`:
+Mock mode uses synthetic data and simulates the Pocket ID round trip in the browser. No external service is contacted. Use `?scenario=empty`, `flaky`, `down`, `denied`, `unmute-error`, `expired-session`, `slow`, `signin-error`, or `cancelled` to exercise alternate states.
 
-| Scenario | Behaviour |
-| --- | --- |
-| `default` | Four synthetic mutes on both sites, including the same show ID on each |
-| `empty` | No mutes |
-| `flaky` | The first list request fails and **Try again** recovers |
-| `down` | The list request always fails |
-| `denied` | Inactive or unmapped account (`42501`) |
-| `unmute-error` | The first unmute fails with a row error |
-| `expired-session` | The RPC rejects the JWT, so the page returns to sign-in |
-| `slow` | 1.5 s responses to show the loading states |
+## Configure the sign-in providers
 
-Mock emails containing `uninvited` simulate an Auth rejection while showing the same confirmation as an invited address. Emails that contain `ratelimit` return a 429. The mock session lives in `sessionStorage`.
+1. Create a confidential Pocket ID client for Ticket Genie. Restrict it to a dedicated group and add only approved recipients.
+2. In Supabase Auth Providers, add an OIDC provider named `custom:pocket-id` with the Pocket ID issuer `https://auth.ethanw.dev`. Enter the client ID and secret in Supabase and register the callback supplied by Supabase in Pocket ID. The Pocket ID callback is a Supabase URL, and Supabase then returns the browser to the website.
+3. Set the Supabase Site URL and allowlist entry to `https://ticketgenie.ethanw.dev/`. Confirm that the intended Pocket ID account can complete first sign-in with the selected Supabase signup policy. If first-use provisioning requires enabling signups, disable email and other unused sign-in providers and rely on the Pocket ID client group to restrict enrollment.
+4. After the approved user first signs in, link their Supabase Auth UUID to their active Ticket Genie recipient. The mute RPCs deny unmapped or inactive users. Check access with an allowed, a disallowed, and an unmapped account before cutover.
 
-## Building against Supabase
+The app uses PKCE and exchanges the returned code in the same browser and origin that started sign-in. Pocket ID's client secret stays in Supabase. No SMTP is required for this flow.
 
-Copy `.env.example` to `.env.local` (git-ignored) and set:
+## Build the static site
 
-- `VITE_SUPABASE_URL` is the project URL.
-- `VITE_SUPABASE_PUBLISHABLE_KEY` must be an `sb_publishable_...` key. Production builds reject other keys before bundling.
-- `VITE_AUTH_REDIRECT_URL` is optional. It is the magic-link callback and defaults to the page's own URL. It must be in the project's Auth redirect allowlist.
+Copy `.env.example` to the ignored `.env.local` and replace the placeholders.
+
+- `VITE_SUPABASE_URL` is the project's Auth and API URL.
+- `VITE_SUPABASE_PUBLISHABLE_KEY` must begin with `sb_publishable_`. The build rejects other key types before bundling.
+- `VITE_AUTH_REDIRECT_URL` defaults to `https://ticketgenie.ethanw.dev/`. For testing, set it to the exact same-origin callback served by the test site and add it to the test project's allowlist.
 
 ```sh
-npm run build         # outputs static files to web/dist/
-npm run preview       # serve dist/ locally
+npm run build
+npm run preview
 ```
 
-`dist/` uses relative asset paths and can be hosted from any static host or sub-path. Live builds don't include the mock client. The project's Auth needs signups disabled, invited users only, the callback URL allowlisted, and SMTP configured.
-
-## Behaviour notes
-
-- Sign-in calls `signInWithOtp` with `shouldCreateUser: false`, so the page never creates accounts. The confirmation does not reveal invite status. The browser still makes a direct Supabase Auth request, whose response may distinguish unknown addresses.
-- It uses the implicit flow, so a link requested on one device or browser still signs in when it's opened in another, such as from the iOS Mail app.
-- Expired or already-used links (`error_code=otp_expired` in the callback) show a "send a new link" message. Auth parameters are removed from the address bar.
-- RPC errors are mapped to states. `42501` shows the access-denied state. JWT errors sign out locally and return to sign-in. Anything else shows the unavailable state with **Try again**. A failed unmute shows a retryable error on that row.
-- After a successful unmute the list is fetched again. Show names are rendered as text, and a missing name falls back to `Show ID <id>`.
+Publish the static files in `web/dist/` only after approval. The production build omits mock client code. For local preview of a real-provider build, use a localhost callback override and the exact corresponding preview origin.

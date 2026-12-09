@@ -2,16 +2,7 @@
 
 export function classifySignInError(error) {
   const code = error?.code || '';
-  const status = error?.status;
-  const message = error?.message || '';
-  if (status === 429 || code === 'over_email_send_rate_limit' || code === 'over_request_rate_limit') {
-    return 'rate_limited';
-  }
-  if (code === 'otp_disabled' || code === 'signup_disabled' || code === 'user_not_found'
-      || /signups? not allowed/i.test(message)) {
-    return 'not_invited';
-  }
-  if (code === 'email_address_invalid' || code === 'validation_failed') return 'invalid_email';
+  if (error?.status === 429 || code === 'over_request_rate_limit') return 'rate_limited';
   return 'unavailable';
 }
 

@@ -62,90 +62,60 @@ describe('sign-in', () => {
     client = createMockClient({ storage: memoryStorage(), delayMs: 0 });
   });
 
-  it('requests a magic link for existing users only and shows the sent state', async () => {
-    const spy = vi.spyOn(client.auth, 'signInWithOtp');
+  it('starts Pocket ID OAuth with the configured callback and waits for navigation', async () => {
+    const spy = vi.spyOn(client.auth, 'signInWithOAuth');
     const { root, app } = mount({ client });
     await app.start();
-    expect(text(root)).toContain('Sign in');
-    root.querySelector('#email').value = 'invitee@example.test';
-    root.querySelector('#email').dispatchEvent(new Event('input'));
-    root.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(root.querySelector('input')).toBeNull();
+    button(root, 'Sign in with Pocket ID').click();
     await settle();
     expect(spy).toHaveBeenCalledWith({
-      email: 'invitee@example.test',
-      options: { shouldCreateUser: false, emailRedirectTo: config.redirectUrl },
+      provider: 'custom:pocket-id',
+      options: { redirectTo: config.redirectUrl },
     });
-    expect(text(root)).toContain('Check your email');
-    expect(text(root)).not.toContain('Open synthetic magic link');
+    expect(button(root, 'Opening Pocket ID').disabled).toBe(true);
   });
 
-  it('shows the same confirmation for invited and uninvited addresses', async () => {
-    const screen = async (email) => {
-      const { root, app } = mount({ client });
-      await app.start();
-      root.querySelector('#email').value = email;
-      root.querySelector('#email').dispatchEvent(new Event('input'));
-      root.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true }));
-      await settle();
-      return text(root).replace(email, '<email>');
-    };
-    const invited = await screen('invitee@example.test');
-    const uninvited = await screen('uninvited@example.test');
-    expect(invited).toContain('Check your email');
-    expect(uninvited).toBe(invited);
-  });
-
-  it.each([
-    ['ratelimit@example.test', 'Too many sign-in links'],
-    ['not-an-email', 'Enter a valid email'],
-  ])('shows an actionable error for %s', async (email, message) => {
+  it('shows a retryable error when starting OAuth throws', async () => {
+    client.auth.signInWithOAuth = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
     const { root, app } = mount({ client });
     await app.start();
-    root.querySelector('#email').value = email;
-    root.querySelector('#email').dispatchEvent(new Event('input'));
-    root.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true }));
+    button(root, 'Sign in with Pocket ID').click();
     await settle();
-    expect(text(root)).toContain(message);
-    expect(root.querySelector('#email').value).toBe(email);
+    expect(text(root)).toContain("Couldn't open Pocket ID");
+    expect(button(root, 'Sign in with Pocket ID').disabled).toBe(false);
   });
 
-  it('shows a retryable error when sending throws', async () => {
-    client.auth.signInWithOtp = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
-    const { root, app } = mount({ client });
-    await app.start();
-    root.querySelector('#email').value = 'invitee@example.test';
-    root.querySelector('#email').dispatchEvent(new Event('input'));
-    root.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true }));
-    await settle();
-    expect(text(root)).toContain("Couldn't send the link");
-    expect(button(root, 'Email me').disabled).toBe(false);
-  });
-
-  it('handles an expired magic-link callback and cleans the URL', async () => {
+  it('handles a cancelled callback and preserves unrelated settings', async () => {
     const { root, app, history } = mount({
-      client,
-      href: 'https://tg.example.test/#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired',
+      client, href: 'https://tg.example.test/?error=access_denied&error_description=cancelled&scenario=cancelled',
     });
+    const exchange = vi.spyOn(client.auth, 'exchangeCodeForSession');
     await app.start();
-    expect(text(root)).toContain('expired or was already used');
+    expect(text(root)).toContain("Pocket ID sign-in didn't complete");
+    expect(history.replaceState).toHaveBeenCalledWith(null, '', '/?scenario=cancelled');
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it('reports an unsuccessful PKCE exchange and removes the code', async () => {
+    const { root, app, history } = mount({ client, href: 'https://tg.example.test/?code=invalid' });
+    await app.start();
+    expect(text(root)).toContain("Pocket ID sign-in didn't complete");
     expect(history.replaceState).toHaveBeenCalledWith(null, '', '/');
   });
 
-  it('treats a callback whose session could not be established as a link error', async () => {
-    client.auth.getSession = vi.fn().mockResolvedValue({ data: { session: null }, error: { message: 'bad' } });
-    const { root, app } = mount({ client, href: 'https://tg.example.test/#access_token=x&refresh_token=y' });
-    await app.start();
-    expect(text(root)).toContain("didn't work");
-  });
-
-  it('signs in from a successful callback', async () => {
-    const storage = memoryStorage();
-    const mock = createMockClient({ storage, delayMs: 0, location: fakeLocation('https://tg.example.test/#mock_token=1') });
-    const { root, app } = mount({ client: mock, href: 'https://tg.example.test/#mock_token=1' });
+  it('exchanges a successful callback exactly once before loading mutes', async () => {
+    const { root, app, history } = mount({ client, href: 'https://tg.example.test/?code=mock-pocket-id' });
+    const exchange = vi.spyOn(client.auth, 'exchangeCodeForSession');
+    const rpc = vi.spyOn(client, 'rpc');
     await app.start();
     await settle();
+    expect(exchange).toHaveBeenCalledExactlyOnceWith('mock-pocket-id');
+    expect(history.replaceState).toHaveBeenCalledWith(null, '', '/');
+    expect(rpc).toHaveBeenCalledWith('list_my_mutes', undefined);
     expect(text(root)).toContain('Muted shows');
   });
+
 });
 
 describe('mute list', () => {
@@ -253,15 +223,15 @@ describe('helpers', () => {
     expect(groups.map((g) => g.site)).toEqual(['houseseats', 'fillaseat', 'other']);
   });
 
-  it('parses callback errors from hash or query', () => {
-    expect(parseAuthCallback(fakeLocation('https://x.test/?error=access_denied&error_code=otp_expired')).error).toBe('expired');
-    expect(parseAuthCallback(fakeLocation('https://x.test/#error=server_error&error_description=Oops')).error).toBe('link_error');
-    expect(parseAuthCallback(fakeLocation('https://x.test/')).error).toBeNull();
+  it('parses OAuth callback data from the query and hash', () => {
+    expect(parseAuthCallback(fakeLocation('https://x.test/?code=abc'))).toEqual({
+      code: 'abc', error: false, hasCredentials: true,
+    });
+    expect(parseAuthCallback(fakeLocation('https://x.test/#error=server_error')).error).toBe(true);
+    expect(parseAuthCallback(fakeLocation('https://x.test/')).error).toBe(false);
   });
 
   it('classifies errors', () => {
-    expect(classifySignInError({ status: 422, code: 'otp_disabled' })).toBe('not_invited');
-    expect(classifySignInError({ status: 400, message: 'Signups not allowed for otp' })).toBe('not_invited');
     expect(classifySignInError({ status: 429 })).toBe('rate_limited');
     expect(classifySignInError({ status: 0, message: 'Failed to fetch' })).toBe('unavailable');
     expect(classifyRpcError({ code: '42501' })).toBe('denied');
@@ -270,11 +240,19 @@ describe('helpers', () => {
   });
 
   it('accepts only publishable keys', () => {
-    const loc = fakeLocation('https://tg.example.test/app/');
+    const loc = fakeLocation('https://ticketgenie.ethanw.dev/');
     const ok = readConfig({ VITE_SUPABASE_URL: 'https://p.supabase.co', VITE_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_abc' }, loc);
-    expect(ok.redirectUrl).toBe('https://tg.example.test/app/');
+    expect(ok.redirectUrl).toBe('https://ticketgenie.ethanw.dev/');
     for (const key of ['sb_secret_abc', 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.x', '']) {
       expect(() => readConfig({ VITE_SUPABASE_URL: 'https://p.supabase.co', VITE_SUPABASE_PUBLISHABLE_KEY: key }, loc)).toThrow(ConfigError);
     }
   });
+  it('requires the app origin for a PKCE callback and allows loopback for testing', () => {
+    const env = { VITE_SUPABASE_URL: 'https://p.supabase.co', VITE_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_abc' };
+    const local = fakeLocation('http://127.0.0.1:5173/');
+    expect(() => readConfig(env, local)).toThrow(ConfigError);
+    expect(() => readConfig({ ...env, VITE_AUTH_REDIRECT_URL: 'javascript:alert(1)' }, local)).toThrow(ConfigError);
+    expect(readConfig({ ...env, VITE_AUTH_REDIRECT_URL: local.origin + '/' }, local).redirectUrl).toBe(local.origin + '/');
+  });
+
 });

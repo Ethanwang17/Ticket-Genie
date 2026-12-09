@@ -7,18 +7,14 @@ const root = document.getElementById('app');
 async function createClientFor(config) {
   // The env check is replaced at build time, so live builds drop the mock chunk.
   if (import.meta.env.VITE_USE_MOCK === 'true') {
-    const { createMockClient, renderMockLinks } = await import('./mock-client.js');
+    const { createMockClient } = await import('./mock-client.js');
     const scenario = new URLSearchParams(window.location.search).get('scenario') || 'default';
-    // Real magic links open as a fresh page load; mimic that for hash links.
-    window.addEventListener('hashchange', () => window.location.reload());
-    const client = createMockClient({ scenario, storage: window.sessionStorage, location: window.location });
-    return { client, sentExtras: renderMockLinks };
+    return createMockClient({ scenario, storage: window.sessionStorage, location: window.location });
   }
   const { createClient } = await import('@supabase/supabase-js');
-  const client = createClient(config.url, config.key, {
-    auth: { flowType: 'implicit', detectSessionInUrl: true, persistSession: true, autoRefreshToken: true },
+  return createClient(config.url, config.key, {
+    auth: { flowType: 'pkce', detectSessionInUrl: false, persistSession: true, autoRefreshToken: true },
   });
-  return { client, sentExtras: null };
 }
 
 async function boot() {
@@ -38,12 +34,12 @@ async function boot() {
     }));
     return;
   }
-  const { client, sentExtras } = await createClientFor(config);
-  await createApp({ root, client, config, sentExtras }).start();
+  const client = await createClientFor(config);
+  await createApp({ root, client, config }).start();
 }
 
 boot().catch((error) => {
-  console.error(error);
+  console.error('Ticket Genie initialization failed', error?.name);
   root.replaceChildren(Object.assign(document.createElement('p'), {
     className: 'card notice error',
     textContent: "Ticket Genie couldn't start. Reload the page to try again.",
