@@ -1,0 +1,56 @@
+# Notification redesign
+
+## Release scope
+
+Dad is the only launch recipient. The operator manages invites and delivery destinations for later recipients. New recipients get events detected after activation, including future changes to known listings. Dad starts with an empty mute list.
+
+Public ntfy is the primary channel for the pilot. Send one actionable notification per show alert and group newly found dates for one show within a detection batch. Include the ticket site, reason, title, date labels when available, listing link, and optional image. Pace large batches. Pushover runs in parallel during the pilot and is disabled for ticket alerts once ntfy proves reliable.
+
+The shared Discord channel remains an independent backup and can retain its existing digest behavior. Retire show-alert DMs, blacklist commands, and button handling for both bots. Skip blacklist import and keep legacy tables through the rollback window. Uptime Kuma monitoring is independent of the ticket alert cutover.
+
+The launch default is both sites and all three alert types (New, Back, New dates). A mute applies to all types and personal delivery channels for a show on one site until undone. Launch the invite-only website for listing and undoing mutes. Defer additional settings, keyword mutes, alert history, and a listing browser. Keep existing scrape hours, detection rules, and date baselines.
+
+## Work and ownership
+
+| Phase | Owner | Dependency and completion |
+| --- | --- | --- |
+| 1. Documentation and contracts | Codex | Commit the shared baseline in the integration worktree. |
+| 2. Backend | Codex | Add schema and transactional enqueue, wire both trackers, implement the delivery worker and providers, implement the mute endpoint and Auth access, and retire the Discord blacklist flow. Verify against isolated services. |
+| 3. Website | Claude Code if approved | Branch from the phase 1 baseline in a separate Orca worktree. Work under `web/` against mocks while phase 2 proceeds. Connect to isolated Supabase after Auth and the mute interface are available. |
+| 4. Integration and review | Codex | Review and integrate the website, then run the release checks. Request a focused Security Engineer review if approved. Bring in another reviewer or QA specialist only for a distinct need. |
+| 5. Pilot and rollout | Codex | Present the release commit, migration order, validation and rollback steps for approval. Seek separate approval for the later self-hosted cutover. |
+
+Codex owns the integration worktree, database, bot code, backend tests, and shared docs. The frontend writer owns only their own worktree. Pin review requests to a commit. Use an isolated checkout if a reviewer needs to write. Share the base commit, allowed paths, contract, and acceptance criteria with any approved agent. Codex verifies the result before integrating it.
+
+## Detection and queue contract
+
+- An event has an immutable occurrence ID, ticket site (`houseseats` or `fillaseat`), string show ID, reason (`new`, `back`, or `dates`), UTC detection time, title, listing URL, optional image URL, and date labels. Date events also hold the exact performance IDs assigned to the batch. The same detection keeps its identity through retries. A later return gets a new occurrence ID.
+- An atomic Supabase operation persists the event and destination jobs before acknowledging the corresponding source pending state. Use the occurrence ID for idempotency and protect against overlapping bot containers acknowledging or enqueueing the same source work. Preserve the current Back cooldown and initial date baselines. The current tracker infers the reason from `last_alerted_at`, so persist the reason explicitly and distinguish queueing from provider acceptance.
+- Store destinations and credentials server-side. Create at most one job per event and destination. Resolve eligible recipients at event detection time using the activation cutoff. Immediately before sending or retrying, check recipient and destination activity and whether the show is muted. Shared Discord is a separate destination and ignores personal mutes.
+- Delivery jobs move through pending, claimed, and terminal states. Claim atomically with an expiring lease and fence updates by claim ownership. Retry transient failures with bounded backoff and honor provider retry guidance. Stop retrying expired alerts or permanent errors and surface persistent failures to the operator. Provider acceptance completes only its own job. An ambiguous timeout after provider acceptance can still cause a duplicate.
+
+## Mute action
+
+The ntfy HTTP action sends an HTTPS `POST` to the `mute-show` Supabase Edge Function with a JSON body containing `token`. The signed token carries an action scope, recipient, site, show ID, expiry, and unique action ID. Validate signature, claims, expiry, and active recipient before writing. The token is the only authorization for this endpoint and carries no browser session or provider credentials.
+
+In one transaction consume the action ID and upsert the mute under the unique recipient/site/show key. A repeat of a successfully used action returns success without changing state, including after an unmute. An invalid or expired action cannot mutate state. Use a successful 2xx response for accepted actions and non-2xx for rejected or failed requests. Keep tokens in request bodies and out of logs. Rotate a leaked public topic and revoke its outstanding actions.
+
+## Website and Auth
+
+The following is the v1 frontend wire contract. Codex owns the Supabase implementation and grants. The browser uses the publishable key and the user's session. No service credentials are exposed. Open signup is disabled and the operator provisions an invited email linked to an active recipient. Use an allowlisted callback URL and SMTP configured for external invitees.
+
+| Use | Browser operation | Result |
+| --- | --- | --- |
+| Sign in | Supabase email magic link for an existing invited account | An authenticated session after callback, or an actionable sign-in or expired-link state. |
+| List mutes | Authenticated Supabase RPC `list_my_mutes()` | Array of rows with `site`, `show_id` (string), `show_name` (string or null), and `muted_at` (UTC timestamp). Show the ID if a display name is unavailable. |
+| Unmute | Authenticated Supabase RPC `unmute_my_show(p_site, p_show_id)` | Success for removal or an already absent mute. Refresh the list after success. Suppressed alerts are not replayed. |
+
+The database resolves recipient ownership from the authenticated user and enforces it with row-level security. RPCs take no recipient ID. Access for inactive or unmapped accounts is denied. Keep provider data, event delivery state, and unrelated scraper tables out of browser grants. The page handles loading, empty list, request errors, and sign-out. The website and the notification button write to the same mute store.
+
+## Verification and cutover
+
+- Verify both sites, all reasons, same show ID across sites, per-recipient and per-channel isolation, later activation with no backlog, and differing outcomes across providers. Exercise queue replay, overlapping workers, partial failures, lease recovery, performance batches, and retry counts.
+- Verify rejected and expired tokens, duplicate taps, replay after unmute, and account isolation with two synthetic recipients. Check the invitation and magic-link flow on Safari. On Dad's iPhone, verify locked-screen delivery over cellular, title and image, listing tap, mute button, unmute, and independent Discord backup.
+- Before production, record the release commit and activation cutoff. Apply the additive migration first. Drain legacy pending items and switch routing with one active delivery path. On rollback, stop the new worker and reconcile outstanding jobs against legacy pending state before restoring the previous path. Keep legacy tables so rollback does not require dropping data.
+- Pilot with Pushover running in parallel. Use one week as a starting checkpoint and extend if the live sample is too sparse. Review accepted and failed deliveries and real phone behavior with Dad before disabling ticket Pushover.
+- After the workflow is finalized, switch the destination to authenticated self-hosted ntfy over HTTPS with per-recipient topic access and the iOS upstream relay. Check delivery on cellular before retiring the public topic. Recipient identity, mutes, and website access carry forward.
