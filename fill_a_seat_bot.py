@@ -17,6 +17,7 @@ from scraper_common import (
 )
 from show_tracker import ShowTracker
 from alerts import deliver_alerts, deliver_and_mark
+from notifications import queue_enabled, enqueue_alerts
 from performances import PerformanceTracker, parse_fillaseat_performances, refresh_dates
 from bot_common import BotKit, require_int_env
 
@@ -77,7 +78,7 @@ headers = page_headers(referer=LOGIN_PAGE_URL)
 # Initialize Discord bot
 intents = discord.Intents.default()
 intents.guilds = True
-intents.members = True
+intents.members = not queue_enabled()
 bot = discord.Bot(intents=intents)
 
 # Initialize Supabase DB
@@ -87,7 +88,7 @@ tracker = ShowTracker(db, "fillaseat", "FillASeat")
 performance_tracker = PerformanceTracker(db, "fillaseat", "FillASeat")
 kit = BotKit(
 	bot, db, site="fillaseat", label="FillASeat", channel_id=DISCORD_CHANNEL_ID,
-	pushover_token_env="FILLASEAT_PUSHOVER_API_TOKEN", command_prefix="fillaseat_",
+	pushover_token_env="FILLASEAT_PUSHOVER_API_TOKEN", command_prefix="fillaseat_", blacklist=not queue_enabled(),
 )
 kit.register_commands(all_shows_command="fillaseat_all_shows")
 send_discord_message = kit.send_channel
@@ -325,6 +326,9 @@ async def run_fillaseat_cycle():
 
 	if not pending and not date_alerts:
 		logger.info("No new shows found in this cycle")
+		return
+	if queue_enabled():
+		await asyncio.to_thread(enqueue_alerts, db, tracker.site, pending, date_alerts)
 		return
 	common = dict(failure_alerts=failure_alerts, send_message=send_discord_message)
 	if pending:

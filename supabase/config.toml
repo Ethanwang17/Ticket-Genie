@@ -1,0 +1,7 @@
+project_id = "ticket-genie"
+
+[auth]
+enable_signup = false
+
+[functions.mute-show]
+verify_jwt = false

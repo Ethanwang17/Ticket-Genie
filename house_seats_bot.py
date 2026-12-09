@@ -17,6 +17,7 @@ from scraper_common import (
 )
 from show_tracker import ShowTracker
 from alerts import deliver_alerts, deliver_and_mark
+from notifications import queue_enabled, enqueue_alerts
 from performances import PerformanceTracker, parse_houseseats_performances, refresh_dates
 from bot_common import BotKit, require_int_env
 
@@ -41,7 +42,7 @@ logger.info("HouseSeats Bot initializing...")
 # Initialize Discord bot with necessary intents and application commands
 intents = discord.Intents.default()
 intents.guilds = True
-intents.members = True
+intents.members = not queue_enabled()
 bot = discord.Bot(intents=intents)
 
 # Add this constant with the other environment variables
@@ -56,7 +57,7 @@ tracker = ShowTracker(db, "houseseats", "HouseSeats")
 performance_tracker = PerformanceTracker(db, "houseseats", "HouseSeats")
 kit = BotKit(
 	bot, db, site="houseseats", label="House Seats", channel_id=DISCORD_CHANNEL_ID,
-	pushover_token_env="HOUSESEATS_PUSHOVER_API_TOKEN", command_prefix="",
+	pushover_token_env="HOUSESEATS_PUSHOVER_API_TOKEN", command_prefix="", blacklist=not queue_enabled(),
 )
 kit.register_commands(all_shows_command="houseseats_all_shows")
 send_discord_message = kit.send_channel
@@ -273,6 +274,9 @@ async def run_houseseats_cycle():
 
 	if not pending and not date_alerts:
 		logger.info("No new shows found in this cycle")
+		return
+	if queue_enabled():
+		await asyncio.to_thread(enqueue_alerts, db, tracker.site, pending, date_alerts)
 		return
 	common = dict(failure_alerts=failure_alerts, send_message=send_discord_message)
 	if pending:

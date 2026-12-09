@@ -3,6 +3,8 @@ from supabase import create_client, Client
 from typing import Dict, List, Optional
 import logging
 
+from notifications import queue_enabled
+
 logger = logging.getLogger(__name__)
 
 class SupabaseDB:
@@ -65,8 +67,11 @@ class SupabaseDB:
             self.client.table(f'{site}_all_shows').upsert(rows, on_conflict='id').execute()
 
     def get_pending_alerts(self, site: str) -> List[Dict]:
+        columns = self.TRACKING_COLUMNS
+        if queue_enabled():
+            columns += ', notification_occurrence_id, notification_reason'
         response = (self.client.table(f'{site}_all_shows')
-                    .select(self.TRACKING_COLUMNS).eq('alert_pending', True).execute())
+                    .select(columns).eq('alert_pending', True).execute())
         return response.data
 
     def mark_alerted(self, site: str, show_ids, alerted_at: str):

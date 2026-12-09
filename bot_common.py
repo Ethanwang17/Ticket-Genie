@@ -31,7 +31,7 @@ def require_int_env(name):
 
 
 class BotKit:
-	def __init__(self, bot, db, *, site, label, channel_id, pushover_token_env, command_prefix):
+	def __init__(self, bot, db, *, site, label, channel_id, pushover_token_env, command_prefix, blacklist=True):
 		"""
 		site: 'houseseats' or 'fillaseat' (table prefix and button ID prefix)
 		label: name shown to users, e.g. 'House Seats'
@@ -45,7 +45,9 @@ class BotKit:
 		self.pushover_token_env = pushover_token_env
 		self.command_prefix = command_prefix
 		self._button_prefix = f"{site}:blacklist:"
-		bot.add_listener(self._on_interaction, "on_interaction")
+		self.blacklist = blacklist
+		if blacklist:
+			bot.add_listener(self._on_interaction, "on_interaction")
 
 	def _db(self, name):
 		"""The SupabaseDB method for this site, e.g. get_houseseats_all_shows."""
@@ -175,44 +177,45 @@ class BotKit:
 		prefix, label = self.command_prefix, self.label
 		run = asyncio.to_thread
 
-		@self.bot.slash_command(name=f"{prefix}blacklist_add", description=f"Add a show to your {label} blacklist")
-		async def blacklist_add(ctx, show_id: str = discord.Option(description="Show ID to blacklist")):
-			try:
-				show_name = await run(self._db("get_{site}_all_shows_name"), show_id)
-				if not show_name:
-					await ctx.respond("Show ID not found. Please check the ID and try again.", ephemeral=True)
-					return
-				await run(self._db("add_{site}_user_blacklist"), ctx.author.id, show_id)
-				await ctx.respond(f"**`{show_name}`** has been added to your {label} blacklist.", ephemeral=True)
-			except Exception as e:
-				logger.error(f"{label}: error adding to blacklist: {e}")
-				await ctx.respond("An error occurred while adding to the blacklist.", ephemeral=True)
+		if self.blacklist:
+			@self.bot.slash_command(name=f"{prefix}blacklist_add", description=f"Add a show to your {label} blacklist")
+			async def blacklist_add(ctx, show_id: str = discord.Option(description="Show ID to blacklist")):
+				try:
+					show_name = await run(self._db("get_{site}_all_shows_name"), show_id)
+					if not show_name:
+						await ctx.respond("Show ID not found. Please check the ID and try again.", ephemeral=True)
+						return
+					await run(self._db("add_{site}_user_blacklist"), ctx.author.id, show_id)
+					await ctx.respond(f"**`{show_name}`** has been added to your {label} blacklist.", ephemeral=True)
+				except Exception as e:
+					logger.error(f"{label}: error adding to blacklist: {e}")
+					await ctx.respond("An error occurred while adding to the blacklist.", ephemeral=True)
 
-		@self.bot.slash_command(name=f"{prefix}blacklist_remove", description=f"Remove a show from your {label} blacklist")
-		async def blacklist_remove(ctx, show_id: str = discord.Option(description="Show ID to remove from blacklist")):
-			try:
-				# The full history, so shows that are no longer listed can be removed too
-				show_name = await run(self._db("get_{site}_all_shows_name"), show_id)
-				if not show_name:
-					await ctx.respond("Show ID not found. Please check the ID and try again.", ephemeral=True)
-					return
-				await run(self._db("remove_{site}_user_blacklist"), ctx.author.id, show_id)
-				await ctx.respond(f"**`{show_name}`** has been removed from your {label} blacklist.", ephemeral=True)
-			except Exception as e:
-				logger.error(f"{label}: error removing from blacklist: {e}")
-				await ctx.respond("An error occurred while removing from the blacklist.", ephemeral=True)
+			@self.bot.slash_command(name=f"{prefix}blacklist_remove", description=f"Remove a show from your {label} blacklist")
+			async def blacklist_remove(ctx, show_id: str = discord.Option(description="Show ID to remove from blacklist")):
+				try:
+					# The full history, so shows that are no longer listed can be removed too
+					show_name = await run(self._db("get_{site}_all_shows_name"), show_id)
+					if not show_name:
+						await ctx.respond("Show ID not found. Please check the ID and try again.", ephemeral=True)
+						return
+					await run(self._db("remove_{site}_user_blacklist"), ctx.author.id, show_id)
+					await ctx.respond(f"**`{show_name}`** has been removed from your {label} blacklist.", ephemeral=True)
+				except Exception as e:
+					logger.error(f"{label}: error removing from blacklist: {e}")
+					await ctx.respond("An error occurred while removing from the blacklist.", ephemeral=True)
 
-		@self.bot.slash_command(name=f"{prefix}blacklist_list", description=f"List all shows in your {label} blacklist")
-		async def blacklist_list(ctx):
-			try:
-				names = await run(self._db("get_{site}_user_blacklists_names"), ctx.author.id)
-				if names:
-					await ctx.respond(f"Your {label} blacklisted shows:\n" + "\n".join(names), ephemeral=True)
-				else:
-					await ctx.respond(f"Your {label} blacklist is empty.", ephemeral=True)
-			except Exception as e:
-				logger.error(f"{label}: error fetching blacklist: {e}")
-				await ctx.respond("An error occurred while fetching your blacklist.", ephemeral=True)
+			@self.bot.slash_command(name=f"{prefix}blacklist_list", description=f"List all shows in your {label} blacklist")
+			async def blacklist_list(ctx):
+				try:
+					names = await run(self._db("get_{site}_user_blacklists_names"), ctx.author.id)
+					if names:
+						await ctx.respond(f"Your {label} blacklisted shows:\n" + "\n".join(names), ephemeral=True)
+					else:
+						await ctx.respond(f"Your {label} blacklist is empty.", ephemeral=True)
+				except Exception as e:
+					logger.error(f"{label}: error fetching blacklist: {e}")
+					await ctx.respond("An error occurred while fetching your blacklist.", ephemeral=True)
 
 		@self.bot.slash_command(name=all_shows_command, description=f"List all {label} shows ever seen")
 		async def all_shows(ctx):

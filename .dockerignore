@@ -13,3 +13,5 @@ config.py
 Procfile
 
 *_cookies.json
+
+.venv/

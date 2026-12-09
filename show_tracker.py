@@ -114,7 +114,8 @@ class ShowTracker:
 		return {
 			row["id"]: {
 				"name": row["name"], "url": row["url"], "image_url": row["image_url"],
-				"reason": "new" if row["last_alerted_at"] is None else "back",
+				"reason": row.get("notification_reason") or ("new" if row["last_alerted_at"] is None else "back"),
+				**({"occurrence_id": row["notification_occurrence_id"]} if "notification_occurrence_id" in row else {}),
 			}
 			for row in self.db.get_pending_alerts(self.site)
 		}

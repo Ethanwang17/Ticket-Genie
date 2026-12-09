@@ -50,6 +50,7 @@ try:
 	logger.info("Importing bot modules...")
 	import house_seats_bot
 	import fill_a_seat_bot
+	from notifications import queue_enabled, run_delivery_worker
 	
 	logger.info("All imports successful!")
 	
@@ -66,6 +67,16 @@ try:
 			asyncio.create_task(house_seats_bot.bot.start(houseseats_token)): "HouseSeats",
 			asyncio.create_task(fill_a_seat_bot.bot.start(fillaseat_token)): "FillASeat",
 		}
+
+		if queue_enabled():
+			from supabase_client import SupabaseDB
+
+			destinations = {
+				"houseseats": house_seats_bot.kit,
+				"fillaseat": fill_a_seat_bot.kit,
+			}
+			task = asyncio.create_task(run_delivery_worker(SupabaseDB(), destinations))
+			tasks[task] = "Notification delivery worker"
 
 		# bot.start() only returns or raises when a bot has stopped for good. Then
 		# exit with an error, so Docker's restart policy brings both back up.

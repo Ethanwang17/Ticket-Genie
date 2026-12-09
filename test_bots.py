@@ -377,6 +377,19 @@ class FillASeatTests(BotTestCase):
 
 
 class CommonTests(BotTestCase):
+    def test_queue_mode_routes_both_scrapers_without_legacy_delivery(self):
+        pending = {"42": {"reason": "new", "occurrence_id": "fixture"}}
+        dates = {"43": {"reason": "dates", "performance_ids": ["99"]}}
+        for module, site in ((self.house, "houseseats"), (self.fill, "fillaseat")):
+            with self.subTest(site=site), patch.dict(os.environ, {"ALERT_DELIVERY_MODE": "queue"}), \
+                 patch.object(module, f"scrape_{site}", return_value=(pending, None)), \
+                 patch.object(module, "refresh_dates", return_value=dates), \
+                 patch.object(module, "deliver_and_mark") as legacy, \
+                 patch.object(module, "enqueue_alerts") as enqueue:
+                asyncio.get_event_loop().run_until_complete(getattr(module, f"run_{site}_cycle")())
+                enqueue.assert_called_once_with(module.db, site, pending, dates)
+                legacy.assert_not_called()
+
     def test_every_scraper_http_call_has_a_timeout(self):
         for filename in ("house_seats_bot.py", "fill_a_seat_bot.py", "bot_common.py"):
             tree = ast.parse((ROOT / filename).read_text())
