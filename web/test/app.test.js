@@ -79,8 +79,23 @@ describe('sign-in', () => {
     expect(text(root)).not.toContain('Open synthetic magic link');
   });
 
+  it('shows the same confirmation for invited and uninvited addresses', async () => {
+    const screen = async (email) => {
+      const { root, app } = mount({ client });
+      await app.start();
+      root.querySelector('#email').value = email;
+      root.querySelector('#email').dispatchEvent(new Event('input'));
+      root.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true }));
+      await settle();
+      return text(root).replace(email, '<email>');
+    };
+    const invited = await screen('invitee@example.test');
+    const uninvited = await screen('uninvited@example.test');
+    expect(invited).toContain('Check your email');
+    expect(uninvited).toBe(invited);
+  });
+
   it.each([
-    ['uninvited@example.test', "doesn't have access"],
     ['ratelimit@example.test', 'Too many sign-in links'],
     ['not-an-email', 'Enter a valid email'],
   ])('shows an actionable error for %s', async (email, message) => {

@@ -2,7 +2,7 @@
 
 A small static site where invited recipients sign in with an email magic link, see their muted shows grouped by ticket site, and unmute them. It follows the v1 contract in [PLAN.md](../PLAN.md#website-and-auth): `list_my_mutes()` and `unmute_my_show(p_site, p_show_id)`.
 
-Built with Vite, vanilla JavaScript and `@supabase/supabase-js`. Needs Node 20 or later.
+Built with Vite, vanilla JavaScript and `@supabase/supabase-js`. Use Node 24.15 or a later Node 24 release.
 
 ## Local development with synthetic data
 
@@ -26,14 +26,14 @@ Mock mode (`.env.mock`) swaps in `src/mock-client.js`. After requesting a link, 
 | `expired-session` | The RPC rejects the JWT, so the page returns to sign-in |
 | `slow` | 1.5 s responses to show the loading states |
 
-Sign-in emails that contain `uninvited` are rejected the way an account that doesn't exist is rejected. Emails that contain `ratelimit` return a 429. The mock session lives in `sessionStorage`.
+Mock emails containing `uninvited` simulate an Auth rejection while showing the same confirmation as an invited address. Emails that contain `ratelimit` return a 429. The mock session lives in `sessionStorage`.
 
 ## Building against Supabase
 
 Copy `.env.example` to `.env.local` (git-ignored) and set:
 
 - `VITE_SUPABASE_URL` is the project URL.
-- `VITE_SUPABASE_PUBLISHABLE_KEY` must be an `sb_publishable_...` key. The build refuses any other key at startup, so a secret or `service_role` key cannot ship.
+- `VITE_SUPABASE_PUBLISHABLE_KEY` must be an `sb_publishable_...` key. Production builds reject other keys before bundling.
 - `VITE_AUTH_REDIRECT_URL` is optional. It is the magic-link callback and defaults to the page's own URL. It must be in the project's Auth redirect allowlist.
 
 ```sh
@@ -45,7 +45,7 @@ npm run preview       # serve dist/ locally
 
 ## Behaviour notes
 
-- Sign-in calls `signInWithOtp` with `shouldCreateUser: false`, so the page never creates accounts.
+- Sign-in calls `signInWithOtp` with `shouldCreateUser: false`, so the page never creates accounts. The confirmation does not reveal invite status. The browser still makes a direct Supabase Auth request, whose response may distinguish unknown addresses.
 - It uses the implicit flow, so a link requested on one device or browser still signs in when it's opened in another, such as from the iOS Mail app.
 - Expired or already-used links (`error_code=otp_expired` in the callback) show a "send a new link" message. Auth parameters are removed from the address bar.
 - RPC errors are mapped to states. `42501` shows the access-denied state. JWT errors sign out locally and return to sign-in. Anything else shows the unavailable state with **Try again**. A failed unmute shows a retryable error on that row.

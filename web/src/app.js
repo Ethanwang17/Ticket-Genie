@@ -9,7 +9,6 @@ const NOTICES = {
   link_error: { tone: 'error', text: "That sign-in link didn't work. Send yourself a new one." },
   session_expired: { tone: 'info', text: 'Your session ended. Sign in again.' },
   signed_out: { tone: 'info', text: "You're signed out." },
-  not_invited: { tone: 'error', text: "That email doesn't have access. Use the address your invite was sent to." },
   rate_limited: { tone: 'error', text: 'Too many sign-in links requested. Wait a minute, then try again.' },
   invalid_email: { tone: 'error', text: 'Enter a valid email address.' },
   unavailable: { tone: 'error', text: "Couldn't send the link. Check your connection and try again." },
@@ -113,7 +112,7 @@ export function createApp({
   function renderSent() {
     return h('section', { class: 'card' },
       h('h1', { tabindex: '-1' }, 'Check your email'),
-      h('p', {}, 'We sent a sign-in link to ', h('strong', {}, state.email), '. Open it on this device.'),
+      h('p', {}, 'If ', h('strong', {}, state.email), ' is invited, it will receive a sign-in link. Open the link on this device.'),
       h('p', { class: 'muted' }, 'The link works once and expires after a short time.'),
       notice(state.notice),
       h('div', { class: 'actions' },
@@ -202,7 +201,8 @@ export function createApp({
     } catch (thrown) {
       error = thrown;
     }
-    if (error) set({ sending: false, view: fromView, notice: classifySignInError(error) });
+    const notice = error ? classifySignInError(error) : null;
+    if (notice && notice !== 'not_invited') set({ sending: false, view: fromView, notice });
     else set({ sending: false, view: 'sent', notice: null });
   }
 
