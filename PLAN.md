@@ -65,7 +65,14 @@ Provision the Auth account and a linked `notification_recipients` row. Configure
 
 ## Phase 5 pilot runbook
 
-**Status: prepared for review.** Application candidate `c40bc69a65317561743a2b070246642f6f43a7d8` passed the isolated end-to-end checks with simulated delivery providers. At preparation time GitHub `main` pointed to `d2f32e68d2d43ba58292703d7626ea8f407960c1`. Record the actual running Coolify release and image before using either as the rollback target. This runbook is a documentation-only change. Build the bot, function, and website from the pinned candidate so all three use the same contract.
+**Status: prepared for review.** Application candidate `c40bc69a65317561743a2b070246642f6f43a7d8` passed the isolated end-to-end checks with simulated delivery providers. GitHub `main` and the current production deployment point to `d2f32e68d2d43ba58292703d7626ea8f407960c1`. See the verified production baseline below for the exact rollback image. This runbook is a documentation-only change. Build the bot, function, and website from the pinned candidate so all three use the same contract.
+
+### Production baseline verified December 9, 2026
+
+- Coolify runs one `ticket-genie` container in legacy mode, built from `main` with the repository Dockerfile. The running image matches the last successful Coolify deployment. Its local tag is `m0ss48go4k0o8kccwgs0gswo:d2f32e68d2d43ba58292703d7626ea8f407960c1` and its Docker image ID is `sha256:74948df15f54528c7dd3cedb3a2875f5df1a16d64e5ebe41328897bfff64cd5c`. No registry copy was configured. Preserve or export this image before cutover and verify it is still present before starting queue mode. Restore legacy runtime settings with the image. [Coolify rollbacks](https://coolify.io/docs/applications/deployments/rollbacks)
+- **Coolify currently has auto-deploy enabled** for the production app, despite the older vault note. It tracks `main` at `HEAD`. Before pushing or merging the candidate to `main`, get approval to disable auto-deploy and confirm the setting. Use the explicit stop/start cutover sequence.
+- The runtime had zero restarts since the current container started. Both bots logged recent completed cycles, and their Discord, Pushover, Supabase, and heartbeat variables are set. The scrape window is 6 AM–5 PM Pacific. All four legacy show/performance pending counts were zero at inspection. Recheck at the cutover. The mute signing secret was absent.
+- The running service role could query the legacy show and performance tables with the expected columns from migrations 001 and 002. The queue tables and `mute-show` endpoint were absent. Hosted Auth reported email sign-in enabled and public signup enabled. No dedicated mute website appeared in Coolify. Supabase recovery points, SMTP, and the future website redirect allowlist still need confirmation in the hosted project before production changes.
 
 ### Before approval
 
