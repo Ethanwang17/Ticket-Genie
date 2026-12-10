@@ -18,7 +18,7 @@ Mock mode uses synthetic data and simulates the Pocket ID round trip in the brow
 ## Configure the sign-in providers
 
 1. Create a confidential Pocket ID client for Ticket Genie. Restrict it to a dedicated group and add only approved recipients.
-2. In Supabase Auth Providers, add an OIDC provider named `custom:pocket-id` with the Pocket ID issuer `https://auth.ethanw.dev`. Enter the client ID and secret in Supabase and register the callback supplied by Supabase in Pocket ID. The Pocket ID callback is a Supabase URL, and Supabase then returns the browser to the website.
+2. In Supabase Auth Providers, add an OIDC provider named `custom:pocket-id` with the Pocket ID issuer `https://auth.ethanw.dev`. Request only the `openid` scope and enable **Allow users without email** for this provider. Enter the client ID and secret in Supabase and register the callback supplied by Supabase in Pocket ID. The Pocket ID callback is a Supabase URL, and Supabase then returns the browser to the website.
 3. Set the Supabase Site URL and allowlist entry to `https://ticketgenie.ethanw.dev/`. Confirm that the intended Pocket ID account can complete first sign-in with the selected Supabase signup policy. If first-use provisioning requires enabling signups, disable email and other unused sign-in providers and rely on the Pocket ID client group to restrict enrollment.
 4. After the approved user first signs in, link their Supabase Auth UUID to their active Ticket Genie recipient. The mute RPCs deny unmapped or inactive users. Check access with an allowed, a disallowed, and an unmapped account before cutover.
 
