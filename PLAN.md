@@ -65,7 +65,13 @@ Provision the Auth account and a linked `notification_recipients` row. Configure
 
 ## Phase 5 pilot runbook
 
-**Status: staged for December 19, 2026 pending owner approval.** Release source is `a4f328d16894e748484d7564a1b3d7a364b38901`, pinned by the local tag `ticket-genie-pilot-2026-12-19-v2`. GitHub `main` and the running legacy bot still point to `d2f32e68d2d43ba58292703d7626ea8f407960c1`. The documented procedure below is for the approved cutover.
+**Status: Pushover-only queue cutover deployed December 11, 2026.** Release source is `a4f328d16894e748484d7564a1b3d7a364b38901`, pinned by `ticket-genie-pilot-2026-12-19-v2` and deployed from GitHub `main`. Dad’s Pushover and the shared Discord channel use queue mode. Dad’s ntfy and Pocket ID setup stays on December 19 pending approval.
+
+### December 11 Pushover-only cutover
+
+- Coolify auto-deploy was paused before advancing `main`. The legacy bot drained all four pending lists and stopped. The previous image and its archive were verified. The new application finished Coolify deployment `zz3qjsf4z2cqs4nrlytbsndt`, and both Discord bots logged in.
+- Dad’s active recipient has only his existing Pushover destination and an empty Auth mapping. Pushover validated the existing group under both application tokens from the running queue-mode bot. No test alert was sent. The shared Discord destination remains active. The activation cutoff is `2026-12-11T08:20:40.381385Z`; old alerts were not replayed.
+- The homelab timer `ticket-genie-first-live-alert.timer` starts at 6 a.m. Pacific on December 11. Its check records the first real Pushover job and the corresponding Discord outcome in `~/.local/share/ticket-genie/cutover-2026-12-19/first-live-delivery.json`. Auto-deploy stays paused until both providers accept that alert and the running release and `main` still match. Provider acceptance confirms dispatch. Dad’s phone is needed to verify presentation and image display.
 
 ### Staged artifacts and preflight
 
@@ -120,11 +126,11 @@ The owner confirmed the two-button alert on the locked iPhone through private nt
 
 If a future older lock-screen action opens the listing without applying the mute, open the original message inside the ntfy app and use its buttons there. Confirm the result in **Muted shows** because the iOS HTTP action gives no success feedback. Mute actions expire after seven days. [ntfy iOS tap handling](https://github.com/binwiederhier/ntfy-ios/blob/main/ntfy/App/AppDelegate.swift)
 
-When Dad is available and the owner approves setup, provision the staged private topic with separate read-only and write-only accounts. Check anonymous denial and confirm the existing Pushover destination before cutover. Have Dad subscribe in ntfy and enable Lock Screen notifications. Switch the dedicated Pocket ID group to Dad and disable the owner test recipient. Have Dad sign in to Ticket Genie once from his iPhone and link his Supabase Auth identity to an inactive recipient. Verify an authenticated session can list only its own mutes once the recipient is activated at cutover. Keep Pushover and Discord during the pilot.
+When Dad is available and the owner approves setup, provision the staged private topic with separate read-only and write-only accounts. Check anonymous denial, have Dad subscribe in ntfy, and enable Lock Screen notifications. Switch the dedicated Pocket ID group to Dad and disable the owner test recipient. Have Dad sign in to Ticket Genie once from his iPhone. Link that Supabase Auth identity to his existing active Pushover recipient. Preserve its December 11 activation cutoff. Check for queued or source-pending alerts before enabling the ntfy destination so earlier alerts are not replayed to it. Keep Pushover and Discord during the pilot. The already-running bot can use the new destination without a redeploy. Publishing the staged website separately adds the on-page unmute confirmation.
 
-Pause if Dad cannot complete Pocket ID sign-in, ntfy credentials fail verification, the rollback cannot be recovered, or pending legacy events cannot be accounted for. Keep the legacy bot serving alerts while resolving any pre-cutover issue. Record the activation timestamp in UTC once the legacy bot is drained and stopped.
+If Dad’s sign-in or private-topic test fails, leave Pushover and Discord running and defer enabling his ntfy destination until it passes.
 
-### Approved cutover sequence
+### Full cutover procedure for reference
 
 1. **Pause Coolify auto-deploy.** After the owner test passes and cutover is approved and before pushing or merging the pilot candidate to `main`, turn off auto-deploy for Ticket Genie. Verify it is off and no Ticket Genie deployment is queued or running. Keep it paused through the manual stop/start and release verification. Recheck the remote `main` revision and fast-forward it to the locally pinned release tag only after the owner approves cutover and auto-deploy is confirmed off. [Coolify auto-deploy controls](https://coolify.io/docs/applications/deployments/automatic-deployments)
 2. **Verify Supabase migration 003 while legacy delivery runs.** The migration was applied during the owner test. If it is absent from the target project, confirm 001 and 002 are present before applying it. Verify the queue tables, service-role RPC access, anonymous denial of mute and delivery data, and healthy legacy scrapes. Pause if migration or permissions checks fail.
