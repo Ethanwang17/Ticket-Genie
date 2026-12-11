@@ -47,6 +47,7 @@ function h(tag, props = {}, ...children) {
 }
 
 const rowKey = (row) => `${row.site}\u0000${row.show_id}`;
+const showName = (row) => (row.show_name && row.show_name.trim() ? row.show_name : `Show ID ${row.show_id}`);
 
 export function createApp({
   root, client, config, location = window.location, history = window.history,
@@ -116,7 +117,7 @@ export function createApp({
     } else if (state.rows.length === 0) {
       body = h('div', { class: 'state' },
         h('p', {}, 'No muted shows.'),
-        h('p', { class: 'muted' }, 'When you tap Mute on an alert, the show appears here so you can undo it.'));
+        h('p', { class: 'muted' }, 'When you tap Mute this show on an alert, the show appears here so you can undo it.'));
     } else {
       body = groupMutes(state.rows).map(renderGroup);
     }
@@ -125,6 +126,8 @@ export function createApp({
       header,
       h('h1', { tabindex: '-1' }, 'Muted shows'),
       h('p', { class: 'muted' }, 'You get no alerts for these shows. Unmute a show to get its alerts again.'),
+      state.unmuted ? h('p', { class: 'notice info', role: 'status' },
+        `Unmuted ${state.unmuted}. You'll get its future alerts again.`) : null,
       body);
   }
 
@@ -138,7 +141,7 @@ export function createApp({
     const key = rowKey(row);
     const pending = state.pending.has(key);
     const error = state.rowErrors.get(key);
-    const name = row.show_name && row.show_name.trim() ? row.show_name : `Show ID ${row.show_id}`;
+    const name = showName(row);
     const when = formatMutedAt(row.muted_at);
     return h('li', { class: 'mute' },
       h('div', { class: 'mute-text' },
@@ -187,7 +190,7 @@ export function createApp({
     const key = rowKey(row);
     const rowErrors = new Map(state.rowErrors);
     rowErrors.delete(key);
-    set({ pending: new Set(state.pending).add(key), rowErrors });
+    set({ pending: new Set(state.pending).add(key), rowErrors, unmuted: null });
     const { error } = await rpc('unmute_my_show', { p_site: row.site, p_show_id: row.show_id });
     if (state.view !== 'mutes') return;
     const pending = new Set(state.pending);
@@ -200,6 +203,7 @@ export function createApp({
       });
     }
     state.pending = pending;
+    state.unmuted = showName(row);
     await loadMutes();
   }
 
@@ -226,7 +230,7 @@ export function createApp({
 
   function showMutes(session) {
     set({
-      view: 'mutes', userEmail: session.user?.email || null, rows: [],
+      view: 'mutes', userEmail: session.user?.email || null, rows: [], unmuted: null,
       pending: new Set(), rowErrors: new Map(), signingOut: false,
     });
     loadMutes();

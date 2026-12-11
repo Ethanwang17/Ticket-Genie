@@ -24,16 +24,21 @@ class ProviderTests(unittest.TestCase):
     def test_ntfy_sends_one_actionable_notification(self):
         with patch("notifications.requests.post", return_value=SimpleNamespace(status_code=200, headers={})) as post:
             notifications.send_phone(NTFY_JOB, None, MUTE_URL, SECRET)
+        post.assert_called_once()
         self.assertEqual(post.call_args.args, ("https://ntfy.sh/",))
         payload = post.call_args.kwargs["json"]
         self.assertEqual(payload["title"], "FillASeat · New dates")
         self.assertEqual(payload["message"], "Test show\nFriday")
         self.assertEqual(payload["click"], NTFY_JOB["event"]["url"])
         self.assertEqual(payload["attach"], NTFY_JOB["event"]["image_url"])
-        action, = payload["actions"]
-        self.assertEqual((action["label"], action["url"], action["method"]),
-                         ("Mute this show", MUTE_URL, "POST"))
-        self.assertIn("token", json.loads(action["body"]))
+        mute, manage = payload["actions"]
+        self.assertEqual((mute["action"], mute["label"], mute["url"], mute["method"]),
+                         ("http", "Mute this show", MUTE_URL, "POST"))
+        self.assertIn("token", json.loads(mute["body"]))
+        self.assertTrue(mute["clear"])
+        # The website signs in with Pocket ID, so this link carries no recipient data.
+        self.assertEqual(manage, {"action": "view", "label": "Manage muted shows",
+                                  "url": "https://ticketgenie.ethanw.dev/"})
 
     def test_pushover_uses_recipient_key_and_site_application(self):
         job = {**NTFY_JOB, "provider": "pushover", "config": {"user_key": "recipient-fixture"}}

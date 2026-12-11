@@ -173,6 +173,8 @@ describe('mute list', () => {
     expect(rpc).toHaveBeenCalledWith('unmute_my_show', { p_site: 'houseseats', p_show_id: '4012' });
     expect(rpc.mock.calls.filter(([name]) => name === 'list_my_mutes')).toHaveLength(2);
     expect(root.querySelectorAll('li.mute')).toHaveLength(3);
+    expect(root.querySelector('[role="status"]').textContent)
+      .toBe("Unmuted Synthetic Comedy Night. You'll get its future alerts again.");
     // Same show ID on the other site stays muted.
     expect(text(root)).toContain('Test Improv Showcase');
   });
@@ -184,6 +186,7 @@ describe('mute list', () => {
     button(root, 'Unmute').click();
     await settle();
     expect(text(root)).toContain("Couldn't unmute");
+    expect(text(root)).not.toContain('Unmuted');
     expect(root.querySelectorAll('li.mute')).toHaveLength(4);
     button(root, 'Unmute').click();
     await settle();

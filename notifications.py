@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 LABELS = {"houseseats": "House Seats", "fillaseat": "FillASeat"}
 REASONS = {"new": "New show", "back": "Back", "dates": "New dates"}
 MAX_ATTEMPTS = 8
+# The Pocket ID website handles sign-in, so this link carries no recipient data.
+MANAGE_MUTES_URL = "https://ticketgenie.ethanw.dev/"
 
 
 def queue_enabled():
@@ -120,6 +122,10 @@ def send_phone(job, kit, mute_url, mute_secret):
                 "headers": {"Content-Type": "application/json"},
                 "body": json.dumps({"token": mint_mute_token(job, mute_secret)}),
                 "clear": True,
+            }, {
+                "action": "view",
+                "label": "Manage muted shows",
+                "url": MANAGE_MUTES_URL,
             }],
         }
         if event.get("image_url"):
