@@ -72,6 +72,9 @@ begin
     and public.listing_title_key(U&'\+01F3AD') is null and public.listing_title_key('&nbsp;') is null,
     'invalid titles must have no key';
   assert public.listing_title_key(U&'caf\00e9') = 'cafe';
+  assert public.listing_title_key(repeat('a', 512) || ' first')
+    <> public.listing_title_key(repeat('a', 512) || ' second'),
+    'a different title is detected past a shared prefix';
 end;
 $$;
 

@@ -62,7 +62,7 @@ as $$
   -- which are not letters or digits and so fall away with whitespace,
   -- punctuation and symbols.
   select nullif(regexp_replace(
-    lower(normalize(regexp_replace(left(p_title, 512),
+    lower(normalize(regexp_replace(p_title,
       '&(amp|lt|gt|quot|apos|nbsp|#0*39|#x0*27);', '', 'gi'), NFKD) collate "und-x-icu"),
     '[^[:alnum:]]', '', 'g'), '');
 $$;
