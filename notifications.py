@@ -72,6 +72,11 @@ def mint_mute_token(job, secret, now=None):
         "show": job["show_id"],
         "exp": int(time.time() if now is None else now) + 7 * 24 * 60 * 60,
     }
+    # The listing generation the alert was sent for. The database refuses the
+    # action once the site has reused the show ID for a different listing.
+    # A database from before migration 004 sends none, so the claim is omitted.
+    if isinstance(job.get("generation"), int):
+        claims["generation"] = job["generation"]
     body = _b64url(json.dumps(claims, separators=(",", ":")).encode())
     signature = hmac.digest(secret.encode(), body.encode(), hashlib.sha256)
     return f"{body}.{_b64url(signature)}"

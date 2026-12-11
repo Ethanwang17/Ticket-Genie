@@ -63,6 +63,27 @@ Provision the Auth account and a linked `notification_recipients` row. Configure
 
 `ALERT_DELIVERY_MODE=queue` enables the new routing and delivery worker. The default `legacy` keeps the current routing available for cutover and rollback. Never run legacy and queue routing together. Queue jobs expire six hours after detection and have a maximum of eight provider attempts. Inspect `notification_deliveries` for failed, pending, or expired jobs. The disposable database integration checks are in `tests/notifications.sql`.
 
+## Show ID reuse safeguard (migration 004)
+
+A listing is a site, show ID and `listing_generation`. When the same site reuses an ID for a substantially different title, the database starts a new generation, announces it as a **New show** to every eligible recipient (including those who muted the previous show), and retires the previous listing's pending and queued work. Mutes record the generation they were made for, so a mute never carries over to a replacement. Different sites stay independent. Nothing already delivered or queued is replayed.
+
+- **Same listing.** Titles compare equal after Unicode NFKD, case folding with the explicit ICU collation `und-x-icu`, and dropping everything except letters and digits. Case, spacing, punctuation, accents, full-width forms and `&amp; &quot; &apos; &#39; &lt; &gt; &nbsp;` are cosmetic. Added or changed words, numbers and other letters are a different listing. The only implementation is `public.listing_title_key`.
+- **Not detected.** A replacement whose title is cosmetically identical to the old one. A title with no letters or digits (or an empty one) never starts or ends a generation, and a show with no earlier valid title has nothing to replace. Other HTML entities (for example `&eacute;`) are not decoded. House Seats already decodes before storing. A scrape that wrongly shows another title once and then the original is treated as two replacements, as any title change is.
+- **Website.** `list_my_mutes()` and `unmute_my_show()` keep their signatures. Stale mutes are hidden through row security and kept in the table. A new mute for the replacement overwrites the stale row.
+
+### Execution order
+
+1. **Apply `migrations/004_listing_identity.sql`** to the target project after 001 to 003. It is additive and transactional. It needs a UTF8 database with the ICU collation `und-x-icu`, and takes brief table locks with a 10 second lock timeout. It rewrites no show rows, so every existing mute stays valid for generation 1, and each show's title key fills in on its first scrape. The already-running bot and the deployed Edge Function keep working, and replacement detection starts at once because it is a database trigger.
+2. **Deploy the updated `mute-show` Edge Function**, then **deploy the bot** carrying the generation in new buttons. Do both promptly after step 1, ideally within the same window. The updated function also works before step 1 because it sends `p_generation` only for tokens that carry one.
+3. **Coordination limit.** Mute buttons without a generation (every button already on a phone, and any from the old bot) are accepted only while the listing is generation 1, and fail closed with 403 after a replacement. So a replacement that happens between steps 1 and 2 is still announced, but its Mute button does nothing until the new bot and function run. A bot updated without the new function behaves the same way. Existing buttons for unchanged listings keep working throughout. Do not skip the function.
+4. Rolling back the bot or function alone is safe: replacements are still detected and announced, with the same non-working button. There is no down migration; code from before 004 runs unchanged on a database with it applied.
+
+### Checks
+
+- `tests/run_postgres_checks.sh` builds a throwaway cluster and runs the 003 checks, a seeded pre-004 upgrade (existing mute, queued event, pending rows), the reuse scenarios, and concurrent replace/mute races. `LOCALE=en_US.UTF-8` repeats it with a locale. It touches no other database.
+- `python -m unittest discover -v` and `deno test --allow-env supabase/functions/mute-show/`.
+- Known race: a send that already passed its last check when the replacement commits is still delivered once. A date check that read the old page just before a replacement could briefly record the new listing's first dates as new.
+
 ## Phase 5 pilot runbook
 
 **Status: Pushover-only queue cutover deployed December 11, 2026.** Release source is `a4f328d16894e748484d7564a1b3d7a364b38901`, pinned by `ticket-genie-pilot-2026-12-19-v2` and deployed from GitHub `main`. Dad’s Pushover and the shared Discord channel use queue mode. Dad’s ntfy and Pocket ID setup stays on December 19 pending approval.

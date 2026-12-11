@@ -1,5 +1,6 @@
 """Exercise the delivery worker without contacting live providers."""
 
+import base64
 import json
 import os
 from types import SimpleNamespace
@@ -67,6 +68,26 @@ class ProviderTests(unittest.TestCase):
         # The website signs in with Pocket ID, so this link carries no recipient data.
         self.assertEqual(manage, {"action": "view", "label": "Manage muted shows",
                                   "url": "https://ticketgenie.ethanw.dev/"})
+
+    def decode_claims(self, token):
+        body = token.split(".")[0]
+        return json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+
+    def test_mute_token_carries_the_listing_generation_when_the_database_supplies_it(self):
+        token = notifications.mint_mute_token({**NTFY_JOB, "generation": 3}, SECRET, now=1_800_000_000)
+        claims = self.decode_claims(token)
+        self.assertEqual(claims["generation"], 3)
+        self.assertEqual((claims["site"], claims["show"], claims["exp"]), ("fillaseat", "42", 1_800_000_000 + 604800))
+
+    def test_mute_token_omits_generation_before_migration_004(self):
+        # prepare_notification returns no generation from a database without migration 004
+        self.assertNotIn("generation", self.decode_claims(notifications.mint_mute_token(NTFY_JOB, SECRET)))
+
+    def test_ntfy_button_is_minted_for_the_generation_that_was_prepared(self):
+        with patch("notifications.requests.post", return_value=SimpleNamespace(status_code=200, headers={})) as post:
+            notifications.send_phone({**NTFY_JOB, "generation": 2}, None, MUTE_URL, SECRET)
+        body = json.loads(post.call_args.kwargs["json"]["actions"][0]["body"])
+        self.assertEqual(self.decode_claims(body["token"])["generation"], 2)
 
     def test_pushover_uses_recipient_key_and_site_application(self):
         post = self.send_pushover(FakeImage(JPEG))

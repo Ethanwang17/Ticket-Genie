@@ -27,6 +27,12 @@ export async function verifyMuteToken(token: string, secret: string, now: number
       !Number.isSafeInteger(claims.exp) || claims.exp <= now || claims.exp > now + 7 * 86400) {
       return null;
     }
+    // Optional: tokens minted before listing generations carry none, and the
+    // database then accepts them only for listings that were never reused.
+    if (claims.generation !== undefined &&
+      (!Number.isSafeInteger(claims.generation) || claims.generation < 1 || claims.generation > 2147483647)) {
+      return null;
+    }
     return claims;
   } catch {
     return null;
@@ -67,6 +73,7 @@ export async function handleRequest(request: Request): Promise<Response> {
         p_site: claims.site,
         p_show_id: claims.show,
         p_expires_at: new Date(claims.exp * 1000).toISOString(),
+        ...(claims.generation === undefined ? {} : { p_generation: claims.generation }),
       }),
       signal: AbortSignal.timeout(5000),
     });

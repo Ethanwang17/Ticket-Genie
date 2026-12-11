@@ -42,7 +42,12 @@ class ShowTrackerTests(unittest.TestCase):
         renamed["1"]["name"] = "Renamed"
         self.tracker.record_scrape(renamed, now=at(0))
         self.assertEqual(self.db.row(SITE, "1")["name"], "Renamed")
+        # The tracker only records the title. Whether it is a different listing
+        # (a reused show ID) is decided by the database trigger from migration
+        # 004, so the rows sent never carry listing identity columns.
         self.assertEqual(self.pending(), {})
+        sent = self.db.saved_rows[-1][0]
+        self.assertFalse({key for key in sent if key.startswith("listing_")})
 
     def test_first_seen_date_is_never_sent(self):
         self.scan(["1", "2", "3", "4", "9"], 0)  # FakeTrackingDB asserts on it
