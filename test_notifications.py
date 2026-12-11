@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import requests
+
 import notifications
 
 
@@ -18,6 +20,32 @@ NTFY_JOB = {
 }
 MUTE_URL = "https://example.invalid/functions/v1/mute-show"
 SECRET = "test-secret-only-for-unit-tests-123"
+
+
+PUSHOVER_JOB = {**NTFY_JOB, "provider": "pushover", "config": {"user_key": "recipient-fixture"}}
+JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 16
+
+
+class FakeImage:
+    """A streamed image response that records how much of it was read."""
+
+    def __init__(self, body, *, status=200, content_type="image/jpeg", content_length=None):
+        self.body, self.status_code, self.read, self.closed = body, status, 0, False
+        self.headers = {"Content-Type": content_type}
+        if content_length is not None:
+            self.headers["Content-Length"] = str(content_length)
+
+    def iter_content(self, chunk_size):
+        for start in range(0, len(self.body), chunk_size):
+            chunk = self.body[start:start + chunk_size]
+            self.read += len(chunk)
+            yield chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
 
 
 class ProviderTests(unittest.TestCase):
@@ -41,14 +69,86 @@ class ProviderTests(unittest.TestCase):
                                   "url": "https://ticketgenie.ethanw.dev/"})
 
     def test_pushover_uses_recipient_key_and_site_application(self):
-        job = {**NTFY_JOB, "provider": "pushover", "config": {"user_key": "recipient-fixture"}}
+        post = self.send_pushover(FakeImage(JPEG))
+        self.assertEqual(post.call_args.kwargs["data"]["user"], "recipient-fixture")
+        self.assertEqual(post.call_args.kwargs["data"]["token"], "app-fixture")
+
+    def send_pushover(self, image=None, *, image_error=None, job=None):
+        job = job or PUSHOVER_JOB
         ok = SimpleNamespace(status_code=200, headers={}, json=lambda: {"status": 1})
         with patch.dict(os.environ, {"TEST_PUSHOVER_API_TOKEN": "app-fixture"}), \
+             patch("notifications.requests.get", return_value=image, side_effect=image_error) as get, \
              patch("notifications.requests.post", return_value=ok) as post:
             notifications.send_phone(job, SimpleNamespace(pushover_token_env="TEST_PUSHOVER_API_TOKEN"),
                                      MUTE_URL, SECRET)
-        self.assertEqual(post.call_args.kwargs["data"]["user"], "recipient-fixture")
-        self.assertEqual(post.call_args.kwargs["data"]["token"], "app-fixture")
+        post.assert_called_once()
+        self.get = get
+        return post
+
+    def assert_text_only(self, post):
+        self.assertIsNone(post.call_args.kwargs["files"])
+        self.assertEqual(post.call_args.kwargs["data"], {
+            "token": "app-fixture", "user": "recipient-fixture", "title": "FillASeat · New dates",
+            "message": "Test show\nFriday", "url": PUSHOVER_JOB["event"]["url"],
+        })
+
+    def test_pushover_sends_listing_image_as_multipart_attachment(self):
+        post = self.send_pushover(FakeImage(JPEG))
+        self.assertEqual(self.get.call_args.args, (PUSHOVER_JOB["event"]["image_url"],))
+        self.assertTrue(self.get.call_args.kwargs["stream"])
+        self.assertEqual(post.call_args.args, ("https://api.pushover.net/1/messages.json",))
+        self.assertEqual(post.call_args.kwargs["files"],
+                         {"attachment": ("show_image.jpg", JPEG, "image/jpeg")})
+        self.assertEqual(post.call_args.kwargs["data"]["title"], "FillASeat · New dates")
+        self.assertEqual(post.call_args.kwargs["data"]["message"], "Test show\nFriday")
+        self.assertEqual(post.call_args.kwargs["data"]["url"], PUSHOVER_JOB["event"]["url"])
+
+    def test_pushover_detects_png_from_bytes(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"\0" * 16
+        post = self.send_pushover(FakeImage(png, content_type="application/octet-stream"))
+        self.assertEqual(post.call_args.kwargs["files"], {"attachment": ("show_image.png", png, "image/png")})
+
+    def test_pushover_without_usable_image_sends_text_once(self):
+        cases = {
+            "download error": dict(image_error=requests.ConnectionError("https://example.invalid/show.jpg")),
+            "missing image": dict(image=FakeImage(b"not found", status=404)),
+            "empty body": dict(image=FakeImage(b"")),
+            "not an image": dict(image=FakeImage(b"<html>login</html>", content_type="text/html")),
+            "unsupported image": dict(image=FakeImage(b"RIFF\0\0\0\0WEBPVP8 ")),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name), self.assertLogs("notifications", "WARNING") as logs:
+                post = self.send_pushover(**kwargs)
+                self.assert_text_only(post)
+                self.assertNotIn("example.invalid", "\n".join(logs.output))
+
+    def test_pushover_without_image_url_skips_download(self):
+        event = {key: value for key, value in PUSHOVER_JOB["event"].items() if key != "image_url"}
+        post = self.send_pushover(job={**PUSHOVER_JOB, "event": event})
+        self.get.assert_not_called()
+        self.assert_text_only(post)
+
+    def test_pushover_attachment_size_limit(self):
+        limit = notifications.PUSHOVER_ATTACHMENT_LIMIT
+        self.assertEqual(limit, 5_242_880)
+        at_limit = JPEG + b"\0" * (limit - len(JPEG))
+        post = self.send_pushover(FakeImage(at_limit))
+        self.assertEqual(len(post.call_args.kwargs["files"]["attachment"][1]), limit)
+
+        # One byte over stops streaming without reading the rest of the body.
+        over = FakeImage(at_limit + b"\0" * (limit + 1))
+        with self.assertLogs("notifications", "WARNING"):
+            post = self.send_pushover(over)
+        self.assert_text_only(post)
+        self.assertLessEqual(over.read, limit + 64 * 1024)
+        self.assertTrue(over.closed)
+
+        # A declared oversize body is refused before any of it is read.
+        declared = FakeImage(at_limit, content_length=limit + 1)
+        with self.assertLogs("notifications", "WARNING"):
+            post = self.send_pushover(declared)
+        self.assert_text_only(post)
+        self.assertEqual(declared.read, 0)
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):

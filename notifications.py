@@ -23,6 +23,15 @@ REASONS = {"new": "New show", "back": "Back", "dates": "New dates"}
 MAX_ATTEMPTS = 8
 # The Pocket ID website handles sign-in, so this link carries no recipient data.
 MANAGE_MUTES_URL = "https://ticketgenie.ethanw.dev/"
+# Pushover takes the image bytes itself, up to this size. https://pushover.net/api#attachments
+PUSHOVER_ATTACHMENT_LIMIT = 5_242_880
+IMAGE_DOWNLOAD_SECONDS = 15
+IMAGE_SIGNATURES = (
+    (b"\xff\xd8\xff", "image/jpeg", "jpg"),
+    (b"\x89PNG\r\n\x1a\n", "image/png", "png"),
+    (b"GIF87a", "image/gif", "gif"),
+    (b"GIF89a", "image/gif", "gif"),
+)
 
 
 def queue_enabled():
@@ -98,6 +107,44 @@ def check_status(status, headers):
     )
 
 
+def pushover_attachment(image_url, show_id=None):
+    """Download a listing image for Pushover as (filename, bytes, MIME), or
+    None when there is no usable image so the text alert still goes out. The
+    download is streamed and stops once it passes Pushover's size limit."""
+    if not image_url:
+        return None
+    reason = None
+    try:
+        # A plain request with no site session, as the legacy Pushover sender makes.
+        with requests.get(image_url, timeout=5, stream=True) as response:
+            declared = response.headers.get("Content-Length", "")
+            if response.status_code != 200:
+                reason = f"HTTP {response.status_code}"
+            elif declared.isdigit() and int(declared) > PUSHOVER_ATTACHMENT_LIMIT:
+                reason = "too large"
+            else:
+                deadline = time.monotonic() + IMAGE_DOWNLOAD_SECONDS
+                body = bytearray()
+                for chunk in response.iter_content(64 * 1024):
+                    body += chunk
+                    if len(body) > PUSHOVER_ATTACHMENT_LIMIT:
+                        reason = "too large"
+                        break
+                    if time.monotonic() > deadline:
+                        reason = "download too slow"
+                        break
+    except Exception as exc:
+        # Exception text can include the image URL, so log only its type.
+        reason = type(exc).__name__
+    if reason is None:
+        for signature, mime, extension in IMAGE_SIGNATURES:
+            if body.startswith(signature):
+                return f"show_image.{extension}", bytes(body), mime
+        reason = "missing or unsupported image"
+    logger.warning("Pushover image skipped for show %s: %s", show_id, reason)
+    return None
+
+
 def send_phone(job, kit, mute_url, mute_secret):
     event, config = job["event"], job["config"]
     title = f"{LABELS[job['site']]} · {REASONS[job['reason']]}"
@@ -139,10 +186,12 @@ def send_phone(job, kit, mute_url, mute_secret):
         token = os.environ.get(kit.pushover_token_env)
         if not token or not config.get("user_key"):
             raise DeliveryFailure("Missing Pushover credentials", retry=False)
+        attachment = pushover_attachment(event.get("image_url"), job.get("show_id"))
         response = requests.post(
             "https://api.pushover.net/1/messages.json",
             data={"token": token, "user": config["user_key"], "title": title,
                   "message": message[:1024], "url": event["url"]},
+            files={"attachment": attachment} if attachment else None,
             timeout=(5, 15), allow_redirects=False,
         )
     else:
