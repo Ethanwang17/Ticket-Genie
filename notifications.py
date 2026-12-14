@@ -20,7 +20,7 @@ import requests
 logger = logging.getLogger(__name__)
 LABELS = {"houseseats": "House Seats", "fillaseat": "FillASeat"}
 NTFY_SITE_EMOJIS = {"houseseats": "🏠", "fillaseat": "🎟️"}
-NTFY_REASON_EMOJIS = {"new": "✨", "back": "🔁", "dates": "📅"}
+NTFY_REASON_EMOJIS = {"new": "🚨", "back": "🔁", "dates": "🗓️"}
 REASONS = {"new": "New show", "back": "Relisted", "dates": "New dates"}
 MAX_ATTEMPTS = 8
 # The Pocket ID website handles sign-in, so this link carries no recipient data.
@@ -156,6 +156,7 @@ def send_phone(job, kit, mute_url, mute_secret):
     event, config = job["event"], job["config"]
     site, reason = job["site"], job["reason"]
     dates = event.get("dates") or []
+    message = "\n".join([event["name"], *dates])
     if job["provider"] == "ntfy":
         base_url = config.get("base_url", "https://ntfy.sh")
         endpoint = urlsplit(base_url)
@@ -164,7 +165,6 @@ def send_phone(job, kit, mute_url, mute_secret):
         if not config.get("topic"):
             raise DeliveryFailure("Missing ntfy topic", retry=False)
         title = f"{NTFY_SITE_EMOJIS[site]} {LABELS[site]} · {NTFY_REASON_EMOJIS[reason]} {REASONS[reason]}"
-        message = "\n".join([f"🎭 {event['name']}", *(f"📅 {date}" for date in dates)])
         payload = {
             "topic": config["topic"],
             "title": title,
@@ -197,7 +197,6 @@ def send_phone(job, kit, mute_url, mute_secret):
             raise DeliveryFailure("Missing Pushover credentials", retry=False)
         attachment = pushover_attachment(event.get("image_url"), job.get("show_id"))
         title = f"{LABELS[site]} · {REASONS[reason]}"
-        message = "\n".join([event["name"], *dates])
         response = requests.post(
             "https://api.pushover.net/1/messages.json",
             data={"token": token, "user": config["user_key"], "title": title,
