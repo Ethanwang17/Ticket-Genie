@@ -56,8 +56,8 @@ class ProviderTests(unittest.TestCase):
         post.assert_called_once()
         self.assertEqual(post.call_args.args, ("https://ntfy.sh/",))
         payload = post.call_args.kwargs["json"]
-        self.assertEqual(payload["title"], "🎟️ FillASeat · 🔁 Relisted")
-        self.assertEqual(payload["message"], "Test show\nFriday")
+        self.assertEqual(payload["title"], "Test show")
+        self.assertEqual(payload["message"], "🎟️ FillASeat · 🔁 Relisted\nFriday")
         self.assertEqual(payload["click"], NTFY_JOB["event"]["url"])
         self.assertEqual(payload["attach"], NTFY_JOB["event"]["image_url"])
         mute, manage = payload["actions"]
@@ -72,8 +72,8 @@ class ProviderTests(unittest.TestCase):
     def test_ntfy_formats_new_shows_and_new_dates(self):
         ok = SimpleNamespace(status_code=200, headers={})
         cases = (
-            ("new", [], "🏠 House Seats · 🚨 New show", "Test show"),
-            ("dates", ["Friday", "Saturday"], "🏠 House Seats · 🗓️ New dates", "Test show\nFriday\nSaturday"),
+            ("new", [], "Test show", "🏠 House Seats · 🚨 New show"),
+            ("dates", ["Friday", "Saturday"], "Test show", "🏠 House Seats · 🗓️ New dates\nFriday\nSaturday"),
         )
         for reason, dates, title, message in cases:
             with self.subTest(reason=reason), patch("notifications.requests.post", return_value=ok) as post:

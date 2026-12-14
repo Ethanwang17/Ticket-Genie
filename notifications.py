@@ -164,11 +164,12 @@ def send_phone(job, kit, mute_url, mute_secret):
             raise DeliveryFailure("Invalid ntfy HTTPS base URL", retry=False)
         if not config.get("topic"):
             raise DeliveryFailure("Missing ntfy topic", retry=False)
-        title = f"{NTFY_SITE_EMOJIS[site]} {LABELS[site]} · {NTFY_REASON_EMOJIS[reason]} {REASONS[reason]}"
+        heading = f"{NTFY_SITE_EMOJIS[site]} {LABELS[site]} · {NTFY_REASON_EMOJIS[reason]} {REASONS[reason]}"
+        ntfy_message = "\n".join([heading, *dates])
         payload = {
             "topic": config["topic"],
-            "title": title,
-            "message": message.encode()[:950].decode(errors="ignore"),
+            "title": event["name"],
+            "message": ntfy_message.encode()[:950].decode(errors="ignore"),
             "click": event["url"],
             "actions": [{
                 "action": "http",
