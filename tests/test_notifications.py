@@ -56,8 +56,8 @@ class ProviderTests(unittest.TestCase):
         post.assert_called_once()
         self.assertEqual(post.call_args.args, ("https://ntfy.sh/",))
         payload = post.call_args.kwargs["json"]
-        self.assertEqual(payload["title"], "🎟️ FillASeat · Relisted")
-        self.assertEqual(payload["message"], "Test show\nFriday")
+        self.assertEqual(payload["title"], "🎟️ FillASeat · 🔁 Relisted")
+        self.assertEqual(payload["message"], "🎭 Test show\n📅 Friday")
         self.assertEqual(payload["click"], NTFY_JOB["event"]["url"])
         self.assertEqual(payload["attach"], NTFY_JOB["event"]["image_url"])
         mute, manage = payload["actions"]
@@ -69,12 +69,19 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(manage, {"action": "view", "label": "Manage muted shows",
                                   "url": "https://ticketgenie.ethanw.dev/"})
 
-    def test_ntfy_house_seats_title_has_a_house_emoji(self):
-        job = {**NTFY_JOB, "site": "houseseats", "reason": "new"}
+    def test_ntfy_formats_new_shows_and_new_dates(self):
         ok = SimpleNamespace(status_code=200, headers={})
-        with patch("notifications.requests.post", return_value=ok) as post:
-            notifications.send_phone(job, None, MUTE_URL, SECRET)
-        self.assertEqual(post.call_args.kwargs["json"]["title"], "🏠 House Seats · New show")
+        cases = (
+            ("new", [], "🏠 House Seats · ✨ New show", "🎭 Test show"),
+            ("dates", ["Friday", "Saturday"], "🏠 House Seats · 📅 New dates", "🎭 Test show\n📅 Friday\n📅 Saturday"),
+        )
+        for reason, dates, title, message in cases:
+            with self.subTest(reason=reason), patch("notifications.requests.post", return_value=ok) as post:
+                event = {**NTFY_JOB["event"], "dates": dates}
+                job = {**NTFY_JOB, "site": "houseseats", "reason": reason, "event": event}
+                notifications.send_phone(job, None, MUTE_URL, SECRET)
+                payload = post.call_args.kwargs["json"]
+                self.assertEqual((payload["title"], payload["message"]), (title, message))
 
     def decode_claims(self, token):
         body = token.split(".")[0]
