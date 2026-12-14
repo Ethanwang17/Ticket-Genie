@@ -18,8 +18,16 @@ Use Python 3.11 and an isolated virtual environment.
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m unittest discover -v
 ```
+
+### Test suites
+
+| Suite | Run from the repo root | Covers |
+| --- | --- | --- |
+| Python and HTML fixtures under `tests/` | `python -m unittest discover -v` | Scraper parsing, show and date detection, alert formatting and delivery |
+| PostgreSQL scripts under `tests/` | `PGBIN="$(pg_config --bindir)" bash tests/run_postgres_checks.sh` | Migrations, queue behavior, mute isolation, and concurrent listing replacement in a disposable PostgreSQL database with ICU |
+| Supabase mute endpoint | `deno test --allow-env=NOTIFICATION_MUTE_SECRET,SUPABASE_URL,SUPABASE_SERVICE_ROLE_KEY supabase/functions/mute-show/` | Signed mute actions and Edge Function request handling |
+| Website (Node.js 24) | `cd web && npm ci && npm test` | Sign-in and managing muted shows |
 
 `run_bots.py` is the runtime entry point. The [Dockerfile](Dockerfile) packages both bots. A live run requires membership credentials, Discord bot and channel settings, and a configured Supabase project. Configure secrets through the environment. Use isolated service credentials and test destinations when testing integrations. The existing migrations are in [migrations/](migrations/).
 

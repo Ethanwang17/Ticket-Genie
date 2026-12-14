@@ -19,9 +19,10 @@ from unittest.mock import patch
 import requests
 
 from show_tracker import ShowTracker
-from test_support import FakeTrackingDB
+from tests.support import FakeTrackingDB
 
-ROOT = Path(__file__).parent
+TEST_DIR = Path(__file__).parent
+ROOT = TEST_DIR.parent
 
 
 class FakeResponse:
@@ -299,7 +300,7 @@ class HouseSeatsTests(BotTestCase):
         self.assertFalse(self.house.db.performance("houseseats", "5001")["alert_pending"])
 
     def test_show_page_fetch_parses_dates_and_skips_login_pages(self):
-        page = FakeResponse((ROOT / "fixtures" / "houseseats_show_multi.html").read_text())
+        page = FakeResponse((TEST_DIR / "fixtures" / "houseseats_show_multi.html").read_text())
         session = ScriptedSession(gets=[page, LOGIN_FORM])
         with patch.object(self.house, "get_session", return_value=session):
             self.assertEqual(len(self.house.fetch_show_performances("8919")), 6)

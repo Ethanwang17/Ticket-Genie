@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from show_tracker import BACK_REALERT_MIN_SECONDS, GONE_AFTER_SECONDS, ShowTracker
-from test_support import FakeTrackingDB, shows
+from tests.support import FakeTrackingDB, shows
 
 T0 = datetime(2026, 12, 4, 18, 0, tzinfo=timezone.utc)
 SITE = "houseseats"

@@ -10,7 +10,7 @@ from unittest.mock import patch
 import discord
 
 import alerts
-from test_support import shows
+from tests.support import shows
 
 
 class FakeUser:

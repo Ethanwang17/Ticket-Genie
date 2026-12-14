@@ -12,7 +12,7 @@ from performances import (
     Performance, PerformanceTracker, date_labels, parse_fillaseat_performances,
     parse_houseseats_performances, refresh_dates,
 )
-from test_support import FakeTrackingDB
+from tests.support import FakeTrackingDB
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SITE = "houseseats"

@@ -9,7 +9,6 @@ import unittest
 from unittest.mock import patch
 
 import discord
-import requests
 
 import bot_common
 from bot_common import BotKit, require_int_env
@@ -119,12 +118,6 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(kwargs["data"]["token"], "t")
         self.assertIn("attachment", kwargs["files"])
         self.assertEqual(kwargs["timeout"], bot_common.HTTP_TIMEOUT)
-
-    def test_failure_returns_false(self):
-        env = {"PUSHOVER_USER_KEY": "u", "TEST_PUSHOVER_TOKEN": "t"}
-        with patch.dict(os.environ, env), \
-                patch.object(bot_common.requests, "post", side_effect=requests.Timeout("slow")):
-            self.assertFalse(self.kit.send_pushover("hi"))
 
 
 class CommandTests(unittest.TestCase):

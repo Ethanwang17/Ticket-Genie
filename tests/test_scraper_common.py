@@ -153,12 +153,12 @@ class FailureStateTests(unittest.TestCase):
         self.assertIsNone(f.last_error)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PollIntervalTests(unittest.TestCase):
     def test_each_wait_is_drawn_fresh_within_bounds(self):
         waits = {next_poll_seconds() for _ in range(50)}
         self.assertGreater(len(waits), 1)
         self.assertTrue(all(POLL_MIN_SECONDS <= w <= POLL_MAX_SECONDS for w in waits))
+
+
+if __name__ == "__main__":
+    unittest.main()
