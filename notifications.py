@@ -19,6 +19,7 @@ import requests
 
 logger = logging.getLogger(__name__)
 LABELS = {"houseseats": "House Seats", "fillaseat": "FillASeat"}
+NTFY_SITE_EMOJIS = {"houseseats": "🏠", "fillaseat": "🎟️"}
 REASONS = {"new": "New show", "back": "Relisted", "dates": "New dates"}
 MAX_ATTEMPTS = 8
 # The Pocket ID website handles sign-in, so this link carries no recipient data.
@@ -163,7 +164,7 @@ def send_phone(job, kit, mute_url, mute_secret):
             raise DeliveryFailure("Missing ntfy topic", retry=False)
         payload = {
             "topic": config["topic"],
-            "title": title,
+            "title": f"{NTFY_SITE_EMOJIS[job['site']]} {title}",
             "message": message.encode()[:950].decode(errors="ignore"),
             "click": event["url"],
             "actions": [{

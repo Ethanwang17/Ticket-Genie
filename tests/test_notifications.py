@@ -56,7 +56,7 @@ class ProviderTests(unittest.TestCase):
         post.assert_called_once()
         self.assertEqual(post.call_args.args, ("https://ntfy.sh/",))
         payload = post.call_args.kwargs["json"]
-        self.assertEqual(payload["title"], "FillASeat · Relisted")
+        self.assertEqual(payload["title"], "🎟️ FillASeat · Relisted")
         self.assertEqual(payload["message"], "Test show\nFriday")
         self.assertEqual(payload["click"], NTFY_JOB["event"]["url"])
         self.assertEqual(payload["attach"], NTFY_JOB["event"]["image_url"])
@@ -68,6 +68,13 @@ class ProviderTests(unittest.TestCase):
         # The website signs in with Pocket ID, so this link carries no recipient data.
         self.assertEqual(manage, {"action": "view", "label": "Manage muted shows",
                                   "url": "https://ticketgenie.ethanw.dev/"})
+
+    def test_ntfy_house_seats_title_has_a_house_emoji(self):
+        job = {**NTFY_JOB, "site": "houseseats", "reason": "new"}
+        ok = SimpleNamespace(status_code=200, headers={})
+        with patch("notifications.requests.post", return_value=ok) as post:
+            notifications.send_phone(job, None, MUTE_URL, SECRET)
+        self.assertEqual(post.call_args.kwargs["json"]["title"], "🏠 House Seats · New show")
 
     def decode_claims(self, token):
         body = token.split(".")[0]
