@@ -19,7 +19,7 @@ import requests
 
 logger = logging.getLogger(__name__)
 LABELS = {"houseseats": "House Seats", "fillaseat": "FillASeat"}
-REASONS = {"new": "New show", "back": "Back", "dates": "New dates"}
+REASONS = {"new": "New show", "back": "Relisted", "dates": "New dates"}
 MAX_ATTEMPTS = 8
 # The Pocket ID website handles sign-in, so this link carries no recipient data.
 MANAGE_MUTES_URL = "https://ticketgenie.ethanw.dev/"

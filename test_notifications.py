@@ -52,11 +52,11 @@ class FakeImage:
 class ProviderTests(unittest.TestCase):
     def test_ntfy_sends_one_actionable_notification(self):
         with patch("notifications.requests.post", return_value=SimpleNamespace(status_code=200, headers={})) as post:
-            notifications.send_phone(NTFY_JOB, None, MUTE_URL, SECRET)
+            notifications.send_phone({**NTFY_JOB, "reason": "back"}, None, MUTE_URL, SECRET)
         post.assert_called_once()
         self.assertEqual(post.call_args.args, ("https://ntfy.sh/",))
         payload = post.call_args.kwargs["json"]
-        self.assertEqual(payload["title"], "FillASeat · New dates")
+        self.assertEqual(payload["title"], "FillASeat · Relisted")
         self.assertEqual(payload["message"], "Test show\nFriday")
         self.assertEqual(payload["click"], NTFY_JOB["event"]["url"])
         self.assertEqual(payload["attach"], NTFY_JOB["event"]["image_url"])

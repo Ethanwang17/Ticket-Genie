@@ -217,7 +217,7 @@ async def notify_users_about_new_shows(new_shows):
 		bot, "FillASeat", new_shows,
 		send_channel=send_discord_message,
 		send_pushover=send_pushover_notification,
-		pushover_title=lambda info: {"back": "🔁 Fill A Seat: show is back", "dates": "📅 Fill A Seat: new dates"}.get(info.get("reason"), "🎟️ Fill A Seat Alert"),
+		pushover_title=lambda info: {"back": "🔁 Fill A Seat: relisted", "dates": "📅 Fill A Seat: new dates"}.get(info.get("reason"), "🎟️ Fill A Seat Alert"),
 		blacklists_for=db.get_fillaseat_user_blacklists_for_shows,
 		make_view=make_blacklist_view,
 		image_ok=image_is_available,

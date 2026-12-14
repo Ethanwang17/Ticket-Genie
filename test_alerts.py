@@ -110,7 +110,7 @@ class DeliverAlertsTests(unittest.TestCase):
 
     def test_back_alerts_are_labelled(self):
         self.deliver(self.pending("1", reason="back"))
-        self.assertTrue(self.channel_calls[0][0].startswith("🔁 Back:"))
+        self.assertTrue(self.channel_calls[0][0].startswith("🔁 Relisted:"))
         self.assertEqual(self.pushover_calls, ["back"])
 
     def test_dm_only_user_setting_limits_dms_to_that_user(self):

@@ -293,7 +293,7 @@ async def notify_users_about_new_shows(new_shows):
 		bot, "House Seats", new_shows,
 		send_channel=send_discord_message,
 		send_pushover=send_pushover_notification,
-		pushover_title=lambda info: {"back": "🔁 House Seats: show is back", "dates": "📅 House Seats: new dates"}.get(info.get("reason"), "🎟️ House Seats Alert"),
+		pushover_title=lambda info: {"back": "🔁 House Seats: relisted", "dates": "📅 House Seats: new dates"}.get(info.get("reason"), "🎟️ House Seats Alert"),
 		blacklists_for=db.get_houseseats_user_blacklists_for_shows,
 		make_view=make_blacklist_view,
 	)

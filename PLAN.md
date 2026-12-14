@@ -8,7 +8,7 @@ Public ntfy is the primary channel for the pilot. Send one actionable notificati
 
 The shared Discord channel remains an independent backup. Queue mode sends one Discord post per event, with independent retry tracking. Retire show-alert DMs, blacklist commands, and button handling for both bots. Skip blacklist import and keep legacy tables through the rollback window. Uptime Kuma monitoring is independent of the ticket alert cutover.
 
-The launch default is both sites and all three alert types (New, Back, New dates). A mute applies to all types and personal delivery channels for a show on one site until undone. Launch the invite-only website for listing and undoing mutes. Defer additional settings, keyword mutes, alert history, and a listing browser. Keep existing scrape hours, detection rules, and date baselines.
+The launch default is both sites and all three alert types (New show, Relisted, New dates). A mute applies to all types and personal delivery channels for a show on one site until undone. Launch the invite-only website for listing and undoing mutes. Defer additional settings, keyword mutes, alert history, and a listing browser. Keep existing scrape hours, detection rules, and date baselines.
 
 ## Work and ownership
 
@@ -25,7 +25,7 @@ Codex owns the integration worktree, database, bot code, backend tests, and shar
 ## Detection and queue contract
 
 - An event has an immutable occurrence ID, ticket site (`houseseats` or `fillaseat`), string show ID, reason (`new`, `back`, or `dates`), UTC detection time, title, listing URL, optional image URL, and date labels. Date events also hold the exact performance IDs assigned to the batch. The same detection keeps its identity through retries. A later return gets a new occurrence ID.
-- An atomic Supabase operation persists the event and destination jobs before acknowledging the corresponding source pending state. Use the occurrence ID for idempotency and protect against overlapping bot containers acknowledging or enqueueing the same source work. Preserve the current Back cooldown and initial date baselines. The current tracker infers the reason from `last_alerted_at`, so persist the reason explicitly and distinguish queueing from provider acceptance.
+- An atomic Supabase operation persists the event and destination jobs before acknowledging the corresponding source pending state. Use the occurrence ID for idempotency and protect against overlapping bot containers acknowledging or enqueueing the same source work. Preserve the current relisted-alert cooldown and initial date baselines. The current tracker infers the reason from `last_alerted_at`, so persist the reason explicitly and distinguish queueing from provider acceptance.
 - Store destinations and credentials server-side. Create at most one job per event and destination. Resolve eligible recipients at event detection time using the activation cutoff. Immediately before sending or retrying, check recipient and destination activity and whether the show is muted. Shared Discord is a separate destination and ignores personal mutes.
 - Delivery jobs move through pending, claimed, and terminal states. Claim atomically with an expiring lease and fence updates by claim ownership. Retry transient failures with bounded backoff and honor provider retry guidance. Stop retrying expired alerts or permanent errors and surface persistent failures to the operator. Provider acceptance completes only its own job. An ambiguous timeout after provider acceptance can still cause a duplicate.
 

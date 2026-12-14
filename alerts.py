@@ -24,7 +24,7 @@ DIGEST_THRESHOLD = 10
 EMBED_FIELD_LIMIT = 25
 
 
-TITLE_PREFIXES = {"back": "🔁 Back: ", "dates": "📅 New dates: "}
+TITLE_PREFIXES = {"back": "🔁 Relisted: ", "dates": "📅 New dates: "}
 
 
 def alert_title(show_id, info):
@@ -49,7 +49,7 @@ def alert_embed(show_id, info, image, color=None):
 
 def digest_embed(label, shows, color):
 	reasons = [info.get("reason") for info in shows.values()]
-	counts = [(reasons.count("new"), "new"), (reasons.count("back"), "back"), (reasons.count("dates"), "with new dates")]
+	counts = [(reasons.count("new"), "new"), (reasons.count("back"), "relisted"), (reasons.count("dates"), "with new dates")]
 	parts = [f"{n} {word}" for n, word in counts if n]
 	embed = discord.Embed(title=f"{label}: {', '.join(parts) or f'{len(shows)} alerts'}", color=color)
 	items = list(shows.items())
