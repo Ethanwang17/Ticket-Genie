@@ -169,6 +169,7 @@ def send_phone(job, kit, mute_url, mute_secret):
         payload = {
             "topic": config["topic"],
             "title": event["name"],
+            "priority": 4,
             "message": ntfy_message.encode()[:950].decode(errors="ignore"),
             "click": event["url"],
             "actions": [{

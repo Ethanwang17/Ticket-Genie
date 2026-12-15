@@ -57,6 +57,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(post.call_args.args, ("https://ntfy.sh/",))
         payload = post.call_args.kwargs["json"]
         self.assertEqual(payload["title"], "Test show")
+        self.assertEqual(payload["priority"], 4)
         self.assertEqual(payload["message"], "🔁 Relisted · 🎟️ FillASeat\nFriday")
         self.assertEqual(payload["click"], NTFY_JOB["event"]["url"])
         self.assertEqual(payload["attach"], NTFY_JOB["event"]["image_url"])
