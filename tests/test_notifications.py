@@ -60,12 +60,14 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(payload["message"], "🔁 Relisted · 🎟️ FillASeat\nFriday")
         self.assertEqual(payload["click"], NTFY_JOB["event"]["url"])
         self.assertEqual(payload["attach"], NTFY_JOB["event"]["image_url"])
-        mute, manage = payload["actions"]
+        mute, manage, open_link = payload["actions"]
         self.assertEqual((mute["action"], mute["label"], mute["url"], mute["method"]),
                          ("http", "Mute this show", MUTE_URL, "POST"))
         self.assertIn("token", json.loads(mute["body"]))
         self.assertTrue(mute["clear"])
         # The website signs in with Pocket ID, so this link carries no recipient data.
+        self.assertEqual(open_link, {"action": "view", "label": "Open link",
+                                     "url": NTFY_JOB["event"]["url"]})
         self.assertEqual(manage, {"action": "view", "label": "Manage muted shows",
                                   "url": "https://ticketgenie.ethanw.dev/"})
 

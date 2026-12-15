@@ -183,6 +183,10 @@ def send_phone(job, kit, mute_url, mute_secret):
                 "action": "view",
                 "label": "Manage muted shows",
                 "url": MANAGE_MUTES_URL,
+            }, {
+                "action": "view",
+                "label": "Open link",
+                "url": event["url"],
             }],
         }
         if event.get("image_url"):
