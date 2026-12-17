@@ -2,7 +2,7 @@
 rotation that finds new dates, and dates in alerts."""
 
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import discord
@@ -156,3 +156,80 @@ class DatesInAlertsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReturningDatesTests(unittest.TestCase):
+    """A listed, upcoming date that is missing for several checks and then
+    reappears is alerted again (House Seats only)."""
+
+    def setUp(self):
+        self.db = FakeTrackingDB()
+        self.db.seed(SITE, "1")
+        self.tracker = PerformanceTracker(self.db, SITE, "HouseSeats", track_returns=True)
+        self.db.seed_performance(SITE, "a", "1")
+        self.db.seed_performance(SITE, "b", "1")
+        self.page = [perf("a"), perf("b")]
+
+    def check(self, now=None):
+        self.tracker.record("1", self.page, alert_new=True, now=now)
+
+    def perf_row(self, perf_id):
+        return self.db.performance(SITE, perf_id)
+
+    def test_date_back_after_enough_misses_alerts_again(self):
+        self.page = [perf("a")]
+        for _ in range(3):
+            self.check()
+        self.assertEqual(self.perf_row("b")["missing_checks"], 3)
+        self.page = [perf("a"), perf("b")]
+        self.check()
+        self.assertTrue(self.perf_row("b")["alert_pending"])
+        self.assertEqual(self.perf_row("b")["missing_checks"], 0)
+        self.assertIn("first_seen_at", self.perf_row("b"))
+        self.assertFalse(self.perf_row("a")["alert_pending"])
+
+    def test_short_gap_is_ignored(self):
+        self.page = [perf("a")]
+        for _ in range(2):
+            self.check()
+        self.page = [perf("a"), perf("b")]
+        self.check()
+        self.assertFalse(self.perf_row("b")["alert_pending"])
+        self.assertEqual(self.perf_row("b")["missing_checks"], 0)
+
+    def test_empty_page_never_counts_as_sold_out(self):
+        self.page = []
+        for _ in range(5):
+            self.check()
+        self.assertEqual(self.perf_row("a")["missing_checks"], 0)
+
+    def test_recently_alerted_date_waits_out_the_cooldown(self):
+        now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        self.perf_row("b").update(missing_checks=3, last_alerted_at=(now - timedelta(hours=1)).isoformat())
+        self.check(now=now)
+        self.assertFalse(self.perf_row("b")["alert_pending"])
+        self.assertEqual(self.perf_row("b")["missing_checks"], 0)
+
+    def test_past_dates_are_not_tracked(self):
+        self.db.seed_performance(SITE, "old", "1", starts_at="2000-01-01T20:00:00")
+        self.page = [perf("a"), perf("b")]
+        self.check()
+        self.assertEqual(self.perf_row("old")["missing_checks"], 0)
+
+    def test_first_check_and_alerted_shows_do_not_rearm(self):
+        self.perf_row("b").update(missing_checks=3)
+        self.tracker.record("1", self.page, alert_new=False)
+        self.assertFalse(self.perf_row("b")["alert_pending"])
+
+    def test_off_by_default(self):
+        tracker = PerformanceTracker(self.db, SITE, "FillASeat")
+        self.page = [perf("a")]
+        for _ in range(4):
+            tracker.record("1", self.page, alert_new=True)
+        self.assertEqual(self.perf_row("b")["missing_checks"], 0)
+
+    def test_returned_date_is_delivered_as_an_alert(self):
+        self.perf_row("b").update(missing_checks=3)
+        self.check()
+        alerts_, stale = self.tracker.pending_alerts()
+        self.assertEqual(alerts_["1"]["performance_ids"], ["b"])

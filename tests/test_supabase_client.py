@@ -111,7 +111,7 @@ class PerformanceMethodsTests(unittest.TestCase):
 
     def test_reads_raise_instead_of_returning_empty(self):
         self.client.fail_on = {"select"}
-        for call in (lambda: self.db.get_performance_ids("houseseats", "1"),
+        for call in (lambda: self.db.get_performance_states("houseseats", "1"),
                      lambda: self.db.get_pending_performances("fillaseat")):
             with self.assertRaises(RuntimeError):
                 call()

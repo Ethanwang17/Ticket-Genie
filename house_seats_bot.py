@@ -54,7 +54,7 @@ db = SupabaseDB()
 logger.info("Supabase database connection established")
 
 tracker = ShowTracker(db, "houseseats", "HouseSeats")
-performance_tracker = PerformanceTracker(db, "houseseats", "HouseSeats")
+performance_tracker = PerformanceTracker(db, "houseseats", "HouseSeats", track_returns=True)
 kit = BotKit(
 	bot, db, site="houseseats", label="House Seats", channel_id=DISCORD_CHANNEL_ID,
 	pushover_token_env="HOUSESEATS_PUSHOVER_API_TOKEN", command_prefix="", blacklist=not queue_enabled(),

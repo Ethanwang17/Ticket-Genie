@@ -66,7 +66,7 @@ class FakeTrackingDB:
 
     def seed_performance(self, site, perf_id, show_id, **fields):
         row = {"id": perf_id, "show_id": show_id, "starts_at": "2099-01-01T20:00:00",
-               "label": "Thu Jan 1, 8:00 PM", "alert_pending": False, "last_alerted_at": None}
+               "label": "Thu Jan 1, 8:00 PM", "alert_pending": False, "last_alerted_at": None, "missing_checks": 0}
         row.update(fields)
         self._perfs(site)[perf_id] = row
 
@@ -79,9 +79,19 @@ class FakeTrackingDB:
         listed.sort(key=lambda r: (r.get("dates_checked_at") is not None, r.get("dates_checked_at") or ""))
         return [{k: r.get(k) for k in ("id", "name", "url", "image_url", "dates_checked_at")} for r in listed[:limit]]
 
-    def get_performance_ids(self, site, show_id):
-        self._maybe_fail("get_performance_ids")
-        return {i for i, r in self._perfs(site).items() if r["show_id"] == show_id}
+    def get_performance_states(self, site, show_id):
+        self._maybe_fail("get_performance_states")
+        return {i: dict(r) for i, r in self._perfs(site).items() if r["show_id"] == show_id}
+
+    def set_performances_missing(self, site, counts):
+        self._maybe_fail("set_performances_missing")
+        for perf_id, count in counts.items():
+            self._perfs(site)[perf_id]["missing_checks"] = count
+
+    def rearm_performances(self, site, ids, now):
+        self._maybe_fail("rearm_performances")
+        for perf_id in ids:
+            self._perfs(site)[perf_id].update(alert_pending=True, missing_checks=0, first_seen_at=now)
 
     def insert_performances(self, site, rows):
         self._maybe_fail("insert_performances")

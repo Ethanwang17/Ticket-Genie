@@ -91,10 +91,30 @@ class SupabaseDB:
                     .limit(limit).execute())
         return response.data
 
-    def get_performance_ids(self, site: str, show_id: str) -> set:
+    def get_performance_states(self, site: str, show_id: str) -> Dict[str, Dict]:
+        """Every performance stored for a show, by ID."""
         response = (self.client.table(f'{site}_performances')
-                    .select('id').eq('show_id', show_id).execute())
-        return {row['id'] for row in response.data}
+                    .select('id, starts_at, alert_pending, last_alerted_at, missing_checks')
+                    .eq('show_id', show_id).execute())
+        return {row['id']: row for row in response.data}
+
+    def set_performances_missing(self, site: str, counts: Dict[str, int]):
+        """Set missing_checks per performance ({id: count}); one update per distinct count."""
+        by_count: Dict[int, list] = {}
+        for perf_id, count in counts.items():
+            by_count.setdefault(count, []).append(perf_id)
+        for count, ids in by_count.items():
+            (self.client.table(f'{site}_performances')
+             .update({'missing_checks': count}).in_('id', ids).execute())
+
+    def rearm_performances(self, site: str, performance_ids, now: str):
+        """Flag returned dates for an alert again. first_seen_at restarts so the
+        delivery window counts from now."""
+        performance_ids = list(performance_ids)
+        if performance_ids:
+            (self.client.table(f'{site}_performances')
+             .update({'alert_pending': True, 'first_seen_at': now, 'missing_checks': 0})
+             .in_('id', performance_ids).execute())
 
     def insert_performances(self, site: str, rows: List[Dict]):
         """Insert new performances; ones already stored are left as they are."""

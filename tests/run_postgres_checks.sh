@@ -36,6 +36,11 @@ new_db fresh; migrate fresh 001_show_tracking.sql 002_performances.sql 003_notif
 psql_db fresh -f "$root/tests/notifications.sql"
 psql_db fresh -f "$root/tests/listing_identity.sql"
 
+step "005 adds the missing_checks column and can run twice"
+migrate fresh 005_returning_dates.sql 005_returning_dates.sql
+psql_db fresh -c "select missing_checks from houseseats_performances limit 0" -c "select missing_checks from fillaseat_performances limit 0"
+psql_db fresh -f "$root/tests/listing_identity.sql"
+
 step "concurrent replacement and mute"
 psql_db fresh -f "$root/tests/concurrency_setup.sql"
 actor() { psql_db fresh -At -c "set role service_role" -c "$1"; }

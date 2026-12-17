@@ -13,13 +13,18 @@ a full pass takes about an hour (see migrations/002_performances.sql).
 - When a show itself is alerted as new or back, its page is fetched once and
   its dates go into that alert; they are recorded silently.
 - House Seats only shows a ticket menu (and so an ID) for bookable
-  performances, so a sold-out date that gets seats again also appears as new.
+  performances, so a sold-out date disappears from the page. IDs are never
+  forgotten, so a returning date is not "new" by itself. Instead, when a
+  listed performance in the future is missing from RETURN_AFTER_MISSES checks
+  in a row and then reappears, it is alerted again (House Seats only; it is
+  unknown how FillASeat shows sold-out dates). Empty pages never count as
+  missing, and a returned date is not alerted again within RETURN_COOLDOWN.
 """
 
 import logging
 import re
 from collections import namedtuple
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytz
 
@@ -35,6 +40,8 @@ def pacific_now():
 Performance = namedtuple("Performance", "id starts_at label")
 
 DATES_PER_ALERT = 6
+RETURN_AFTER_MISSES = 3
+RETURN_COOLDOWN = timedelta(hours=6)
 
 
 def _label(moment):
@@ -119,15 +126,23 @@ def date_labels(performances, limit=DATES_PER_ALERT, now=None):
 	return labels
 
 
+def _parse_time(value):
+	"""A stored timestamp as a datetime (aware when it has a zone), or None."""
+	if value is None or isinstance(value, datetime):
+		return value
+	return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
 class PerformanceTracker:
 	"""Records performances per show and finds new dates to alert. All
 	database calls raise on error; callers treat date checks as best effort."""
 
-	def __init__(self, db, site, label, shows_per_cycle=2):
+	def __init__(self, db, site, label, shows_per_cycle=2, track_returns=False):
 		self.db = db
 		self.site = site
 		self.label = label
 		self.shows_per_cycle = shows_per_cycle
+		self.track_returns = track_returns
 
 	def shows_due(self, exclude=()):
 		"""Listed shows whose dates were checked longest ago (never-checked first)."""
@@ -139,8 +154,8 @@ class PerformanceTracker:
 		"""Store a show's performances. New ones are marked for an alert only if
 		alert_new (the show had been checked before). Returns the new ones."""
 		now = now or datetime.now(timezone.utc)
-		known = self.db.get_performance_ids(self.site, show_id)
-		new = [p for p in performances if p.id not in known]
+		states = self.db.get_performance_states(self.site, show_id)
+		new = [p for p in performances if p.id not in states]
 		if new:
 			self.db.insert_performances(self.site, [
 				{
@@ -152,8 +167,40 @@ class PerformanceTracker:
 			])
 			if alert_new:
 				logger.info(f"{self.label}: show {show_id} has {len(new)} new date(s)")
+		if self.track_returns and alert_new and performances:
+			self._track_returns(show_id, states, {p.id for p in performances}, now)
 		self.db.set_dates_checked(self.site, show_id, now.isoformat())
 		return new
+
+	def _track_returns(self, show_id, states, present, now):
+		"""Count checks that missed an upcoming date, and re-alert one that comes
+		back after enough misses. Only called for a non-empty page, so a broken
+		or logged-out page is never read as a sell-out."""
+		today = pacific_now()
+		counts, rearm = {}, []
+		for perf_id, row in states.items():
+			starts_at = _parse_time(row.get("starts_at"))
+			if starts_at is None or starts_at.replace(tzinfo=None) < today:
+				continue
+			misses = row.get("missing_checks") or 0
+			if perf_id not in present:
+				counts[perf_id] = misses + 1
+				continue
+			if misses == 0:
+				continue
+			last_alerted = _parse_time(row.get("last_alerted_at"))
+			if last_alerted is not None and last_alerted.tzinfo is None:
+				last_alerted = last_alerted.replace(tzinfo=timezone.utc)
+			recently = last_alerted is not None and now - last_alerted < RETURN_COOLDOWN
+			if misses >= RETURN_AFTER_MISSES and not row.get("alert_pending") and not recently:
+				rearm.append(perf_id)
+			else:
+				counts[perf_id] = 0
+		if counts:
+			self.db.set_performances_missing(self.site, counts)
+		if rearm:
+			self.db.rearm_performances(self.site, rearm, now.isoformat())
+			logger.info(f"{self.label}: show {show_id} has {len(rearm)} date(s) back on sale")
 
 	def pending_alerts(self, now=None):
 		"""New-date alerts not yet delivered, grouped per show:
