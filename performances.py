@@ -42,9 +42,11 @@ Performance = namedtuple("Performance", "id starts_at label")
 DATES_PER_ALERT = 6
 RETURN_AFTER_MISSES = 3
 RETURN_COOLDOWN = timedelta(hours=6)
-# Pending date alerts older than this would be expired by the notification
-# queue (see enqueue_notification), and would expire a fresh date batched with them
-PENDING_MAX_AGE = timedelta(hours=6)
+# The notification queue expires a date alert six hours after its oldest
+# pending date was first seen (see enqueue_notification). Pending dates older
+# than this (an hour of margin) are dropped so they cannot shorten or expire
+# the window of a fresh date batched with them.
+PENDING_MAX_AGE = timedelta(hours=5)
 
 
 def _label(moment):
@@ -129,6 +131,16 @@ def date_labels(performances, limit=DATES_PER_ALERT, now=None):
 	return labels
 
 
+def _expired(first_seen_at):
+	"""True when a pending date has waited past PENDING_MAX_AGE (pending_alerts drops it)."""
+	first_seen = _parse_time(first_seen_at)
+	if first_seen is None:
+		return False
+	if first_seen.tzinfo is None:
+		first_seen = first_seen.replace(tzinfo=timezone.utc)
+	return datetime.now(timezone.utc) - first_seen >= PENDING_MAX_AGE
+
+
 def _parse_time(value):
 	"""A stored timestamp as a datetime (aware when it has a zone), or None."""
 	if value is None or isinstance(value, datetime):
@@ -202,7 +214,8 @@ class PerformanceTracker:
 			if last_alerted is not None and last_alerted.tzinfo is None:
 				last_alerted = last_alerted.replace(tzinfo=timezone.utc)
 			recently = last_alerted is not None and now - last_alerted < RETURN_COOLDOWN
-			if misses >= RETURN_AFTER_MISSES and not row.get("alert_pending") and not recently:
+			pending = bool(row.get("alert_pending")) and not _expired(row.get("first_seen_at"))
+			if misses >= RETURN_AFTER_MISSES and not pending and not recently:
 				rearm.append(perf_id)
 			else:
 				counts[perf_id] = 0
@@ -222,15 +235,10 @@ class PerformanceTracker:
 			return {}, []
 		shows = self.db.get_shows(self.site, {row["show_id"] for row in rows})
 		grouped, stale = {}, []
-		utc_now = datetime.now(timezone.utc)
 		for row in rows:
-			first_seen = _parse_time(row.get("first_seen_at"))
-			if first_seen is not None:
-				if first_seen.tzinfo is None:
-					first_seen = first_seen.replace(tzinfo=timezone.utc)
-				if utc_now - first_seen > PENDING_MAX_AGE:
-					stale.append(row["id"])
-					continue
+			if _expired(row.get("first_seen_at")):
+				stale.append(row["id"])
+				continue
 			starts_at = datetime.fromisoformat(row["starts_at"]) if row.get("starts_at") else None
 			if starts_at and starts_at.replace(tzinfo=None) < now:
 				stale.append(row["id"])

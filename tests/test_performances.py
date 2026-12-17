@@ -260,3 +260,19 @@ class ReturningDatesTests(unittest.TestCase):
         alerts_, stale = self.tracker.pending_alerts()
         self.assertEqual(alerts_["1"]["performance_ids"], ["b"])
         self.assertEqual(stale, ["a"])
+
+    def test_expired_pending_date_that_returns_is_rearmed(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+        self.perf_row("b").update(alert_pending=True, missing_checks=3, first_seen_at=old)
+        self.check()
+        self.assertTrue(self.perf_row("b")["alert_pending"])
+        self.assertNotEqual(self.perf_row("b")["first_seen_at"], old)
+        alerts_, stale = self.tracker.pending_alerts()
+        self.assertEqual(alerts_["1"]["performance_ids"], ["b"])
+        self.assertEqual(stale, [])
+
+    def test_fresh_pending_date_is_not_rearmed(self):
+        fresh = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        self.perf_row("b").update(alert_pending=True, missing_checks=3, first_seen_at=fresh)
+        self.check()
+        self.assertEqual(self.perf_row("b")["first_seen_at"], fresh)

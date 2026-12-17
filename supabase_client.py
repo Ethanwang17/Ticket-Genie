@@ -94,7 +94,7 @@ class SupabaseDB:
     def get_performance_states(self, site: str, show_id: str) -> Dict[str, Dict]:
         """Every performance stored for a show, by ID."""
         response = (self.client.table(f'{site}_performances')
-                    .select('id, starts_at, alert_pending, last_alerted_at, missing_checks')
+                    .select('id, starts_at, alert_pending, last_alerted_at, first_seen_at, missing_checks')
                     .eq('show_id', show_id).execute())
         return {row['id']: row for row in response.data}
 
