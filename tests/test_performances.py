@@ -233,3 +233,30 @@ class ReturningDatesTests(unittest.TestCase):
         self.check()
         alerts_, stale = self.tracker.pending_alerts()
         self.assertEqual(alerts_["1"]["performance_ids"], ["b"])
+
+    def test_back_alert_fetch_resets_counters_so_no_duplicate_follows(self):
+        self.perf_row("b").update(missing_checks=3)
+        self.tracker.record("1", self.page, alert_new=False)  # the Back alert's own fetch
+        self.assertEqual(self.perf_row("b")["missing_checks"], 0)
+        self.check()  # the next ordinary check
+        self.assertFalse(self.perf_row("b")["alert_pending"])
+
+    def test_silent_fetch_does_not_count_misses(self):
+        self.page = [perf("a")]
+        self.tracker.record("1", self.page, alert_new=False)
+        self.assertEqual(self.perf_row("b")["missing_checks"], 0)
+
+    def test_miss_counter_stops_at_the_threshold(self):
+        self.page = [perf("a")]
+        for _ in range(6):
+            self.check()
+        self.assertEqual(self.perf_row("b")["missing_checks"], 3)
+
+    def test_old_pending_date_cannot_expire_a_fresh_return(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+        self.perf_row("a").update(alert_pending=True, first_seen_at=old)
+        self.perf_row("b").update(missing_checks=3)
+        self.check()
+        alerts_, stale = self.tracker.pending_alerts()
+        self.assertEqual(alerts_["1"]["performance_ids"], ["b"])
+        self.assertEqual(stale, ["a"])

@@ -128,7 +128,7 @@ class SupabaseDB:
 
     def get_pending_performances(self, site: str) -> List[Dict]:
         response = (self.client.table(f'{site}_performances')
-                    .select('id, show_id, starts_at, label').eq('alert_pending', True).execute())
+                    .select('id, show_id, starts_at, label, first_seen_at').eq('alert_pending', True).execute())
         return response.data
 
     def mark_performances_alerted(self, site: str, performance_ids, alerted_at: str):

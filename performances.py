@@ -42,6 +42,9 @@ Performance = namedtuple("Performance", "id starts_at label")
 DATES_PER_ALERT = 6
 RETURN_AFTER_MISSES = 3
 RETURN_COOLDOWN = timedelta(hours=6)
+# Pending date alerts older than this would be expired by the notification
+# queue (see enqueue_notification), and would expire a fresh date batched with them
+PENDING_MAX_AGE = timedelta(hours=6)
 
 
 def _label(moment):
@@ -167,15 +170,18 @@ class PerformanceTracker:
 			])
 			if alert_new:
 				logger.info(f"{self.label}: show {show_id} has {len(new)} new date(s)")
-		if self.track_returns and alert_new and performances:
-			self._track_returns(show_id, states, {p.id for p in performances}, now)
+		if self.track_returns and performances:
+			self._track_returns(show_id, states, {p.id for p in performances}, now, count_misses=alert_new)
 		self.db.set_dates_checked(self.site, show_id, now.isoformat())
 		return new
 
-	def _track_returns(self, show_id, states, present, now):
+	def _track_returns(self, show_id, states, present, now, count_misses=True):
 		"""Count checks that missed an upcoming date, and re-alert one that comes
 		back after enough misses. Only called for a non-empty page, so a broken
-		or logged-out page is never read as a sell-out."""
+		or logged-out page is never read as a sell-out. With count_misses False
+		(a first check, or the page fetch of a New or Back alert, which already
+		announces what is on it) dates that are present only get their counter
+		reset: nothing is counted or re-armed."""
 		today = pacific_now()
 		counts, rearm = {}, []
 		for perf_id, row in states.items():
@@ -184,9 +190,13 @@ class PerformanceTracker:
 				continue
 			misses = row.get("missing_checks") or 0
 			if perf_id not in present:
-				counts[perf_id] = misses + 1
+				if count_misses and misses < RETURN_AFTER_MISSES:
+					counts[perf_id] = misses + 1
 				continue
 			if misses == 0:
+				continue
+			if not count_misses:
+				counts[perf_id] = 0
 				continue
 			last_alerted = _parse_time(row.get("last_alerted_at"))
 			if last_alerted is not None and last_alerted.tzinfo is None:
@@ -212,7 +222,15 @@ class PerformanceTracker:
 			return {}, []
 		shows = self.db.get_shows(self.site, {row["show_id"] for row in rows})
 		grouped, stale = {}, []
+		utc_now = datetime.now(timezone.utc)
 		for row in rows:
+			first_seen = _parse_time(row.get("first_seen_at"))
+			if first_seen is not None:
+				if first_seen.tzinfo is None:
+					first_seen = first_seen.replace(tzinfo=timezone.utc)
+				if utc_now - first_seen > PENDING_MAX_AGE:
+					stale.append(row["id"])
+					continue
 			starts_at = datetime.fromisoformat(row["starts_at"]) if row.get("starts_at") else None
 			if starts_at and starts_at.replace(tzinfo=None) < now:
 				stale.append(row["id"])
