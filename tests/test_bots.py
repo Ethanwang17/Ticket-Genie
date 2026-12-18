@@ -365,6 +365,12 @@ class FillASeatTests(BotTestCase):
         f.COOKIES_PATH = os.path.join(self.tmp.name, "fill_cookies.json")
         self.logins = []
 
+    def test_image_check_does_not_use_the_logged_in_session(self):
+        with patch.object(self.fill.requests, "head", return_value=FakeResponse(status_code=200)) as head:
+            self.assertTrue(self.fill.image_is_available("https://images.example.invalid/a.jpg"))
+        head.assert_called_once()
+        self.assertNotIn("cookies", head.call_args.kwargs)
+
     def script(self, events, login_ok=True):
         f = self.fill
         for p in (

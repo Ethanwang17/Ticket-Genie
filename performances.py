@@ -51,6 +51,10 @@ PENDING_MAX_AGE = timedelta(hours=5)
 # keep taking the rotation's slots: 5 minutes, doubling to at most an hour.
 RETRY_BACKOFF_MIN = timedelta(minutes=5)
 RETRY_BACKOFF_MAX = timedelta(hours=1)
+# An empty first page is not trusted as a baseline (the page may be broken), but a show
+# whose page is empty this many checks in a row has really no bookable dates yet, so it
+# is baselined as empty and a date that opens later is alerted.
+EMPTY_FIRST_BASELINE = 3
 
 
 def _label(moment):
@@ -164,6 +168,7 @@ class PerformanceTracker:
 		self.track_returns = track_returns
 		# show_id -> (not_before, backoff): kept in memory, so a restart retries everything
 		self._retry = {}
+		self._empty_first = {}  # show_id -> consecutive empty first checks
 
 	def note_failure(self, show_id, now=None):
 		"""A show's page couldn't be read: leave it out of the rotation for a while."""
@@ -322,10 +327,15 @@ def refresh_dates(tracker, pending, fetch_performances, max_alert_fetches=10):
 					"the page layout may have changed"
 				)
 		if not performances and not alert_new and not tracker.db.get_performance_states(tracker.site, show_id):
-			# An empty page can't baseline a show that has no dates on record: a later
-			# real page would then announce every existing date. Back off instead.
-			tracker.note_failure(show_id)
-			return performances
+			# An empty page can't baseline a show that has no dates on record yet: a later
+			# real page would announce every existing date. Back off, and only accept the
+			# empty baseline after EMPTY_FIRST_BASELINE empty checks in a row.
+			count = tracker._empty_first.get(show_id, 0) + 1
+			if count < EMPTY_FIRST_BASELINE:
+				tracker._empty_first[show_id] = count
+				tracker.note_failure(show_id)
+				return performances
+		tracker._empty_first.pop(show_id, None)
 		tracker.record(show_id, performances, alert_new=alert_new)
 		tracker.note_success(show_id)
 		return performances

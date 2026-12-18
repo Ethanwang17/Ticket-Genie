@@ -376,3 +376,37 @@ class ReturningDatesTests(unittest.TestCase):
         self.perf_row("b").update(alert_pending=True, missing_checks=3, first_seen_at=fresh)
         self.check()
         self.assertEqual(self.perf_row("b")["first_seen_at"], fresh)
+
+
+class EmptyFirstBaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeTrackingDB()
+        self.db.seed(SITE, "1")
+        self.tracker = PerformanceTracker(self.db, SITE, "HouseSeats", shows_per_cycle=2)
+        self.page = []
+
+    def check_once(self):
+        self.tracker._retry.clear()
+        return refresh_dates(self.tracker, {}, lambda show_id: self.page)
+
+    def test_show_empty_three_checks_in_a_row_is_baselined_empty(self):
+        for _ in range(2):
+            self.check_once()
+            self.assertIsNone(self.db.row(SITE, "1").get("dates_checked_at"))
+        self.check_once()
+        self.assertIsNotNone(self.db.row(SITE, "1")["dates_checked_at"])
+
+    def test_date_opening_after_an_empty_baseline_is_alerted(self):
+        for _ in range(3):
+            self.check_once()
+        self.page = [perf("a")]
+        alerts_ = self.check_once()
+        self.assertEqual(alerts_["1"]["performance_ids"], ["a"])
+
+    def test_a_populated_page_resets_the_empty_count(self):
+        self.check_once()
+        self.check_once()
+        self.page = [perf("a")]
+        self.check_once()  # silent baseline
+        self.assertNotIn("1", self.tracker._empty_first)
+        self.assertIsNotNone(self.db.row(SITE, "1")["dates_checked_at"])

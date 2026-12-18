@@ -42,13 +42,13 @@ class CookieStorageTests(unittest.TestCase):
 
     def test_expired_cookie_is_not_restored(self):
         with open(self.path, "w") as f:
-            json.dump([{"name": "sid", "value": "x", "domain": "a.example.invalid", "path": "/",
-                        "secure": True, "expires": 1}], f)
+            json.dump([
+                {"name": "old", "value": "x", "domain": "a.example.invalid", "path": "/", "secure": True, "expires": 1},
+                {"name": "live", "value": "y", "domain": "a.example.invalid", "path": "/", "secure": True, "expires": None},
+            ], f)
         session = requests.Session()
         load_cookies(session, self.path)
-        self.assertEqual(len(session.cookies), 0)
-
-
+        self.assertEqual([c.name for c in session.cookies], ["live"])
 
 
 class ShowCountGuardTests(unittest.TestCase):

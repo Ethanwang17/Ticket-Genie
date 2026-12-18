@@ -12,7 +12,7 @@ config.py
 .env
 Procfile
 
-*_cookies.json
+*_cookies.json*
 
 .venv/
 web/
