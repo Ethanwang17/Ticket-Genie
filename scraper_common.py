@@ -9,7 +9,7 @@ import random
 import time
 
 import requests
-from requests.utils import cookiejar_from_dict, dict_from_cookiejar
+from requests.cookies import RequestsCookieJar, create_cookie
 
 logger = logging.getLogger(__name__)
 
@@ -59,22 +59,60 @@ def cookie_path(filename):
 
 
 def load_cookies(session, path):
+	"""Restore saved cookies with their domain, path, Secure flag and expiry.
+	A file in the old format (a plain name -> value dict) has no scope, so it is
+	ignored and the bot logs in again."""
 	try:
-		if os.path.exists(path):
-			with open(path, "r") as f:
-				session.cookies = cookiejar_from_dict(json.load(f))
-			logger.info(f"Loaded cookies from {path}")
+		if not os.path.exists(path):
+			return
+		with open(path, "r") as f:
+			saved = json.load(f)
+		if not isinstance(saved, list):
+			logger.info(f"Ignoring cookies in the old format at {path}; logging in again")
+			return
+		jar = RequestsCookieJar()
+		now = time.time()
+		for item in saved:
+			if not item.get("domain"):
+				continue
+			if item.get("expires") is not None and item["expires"] < now:
+				continue
+			jar.set_cookie(create_cookie(
+				name=item["name"], value=item["value"], domain=item["domain"],
+				path=item.get("path") or "/", secure=bool(item.get("secure")),
+				expires=item.get("expires"), rest={"HttpOnly": item.get("httponly")} if item.get("httponly") else {},
+			))
+		session.cookies = jar
+		logger.info(f"Loaded cookies from {path}")
 	except Exception as e:
 		logger.warning(f"Failed to load cookies from {path}: {e}")
 
 
 def save_cookies(session, path):
+	"""Write the cookies with their attributes, atomically and readable only by
+	the application user."""
+	temp = f"{path}.tmp"
 	try:
-		with open(path, "w") as f:
-			json.dump(dict_from_cookiejar(session.cookies), f)
+		saved = [
+			{
+				"name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
+				"secure": bool(c.secure), "expires": c.expires,
+				"httponly": c.has_nonstandard_attr("HttpOnly"),
+			}
+			for c in session.cookies
+		]
+		fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+		with os.fdopen(fd, "w") as f:
+			json.dump(saved, f)
+		os.chmod(temp, 0o600)
+		os.replace(temp, path)
 		logger.info(f"Saved cookies to {path}")
 	except Exception as e:
 		logger.warning(f"Failed to save cookies to {path}: {e}")
+		try:
+			os.remove(temp)
+		except OSError:
+			pass
 
 
 class ShowCountGuard:

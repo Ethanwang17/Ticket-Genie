@@ -138,6 +138,15 @@ class SupabaseDB:
              .update({'alert_pending': False, 'last_alerted_at': alerted_at})
              .in_('id', performance_ids).execute())
 
+    def discard_pending_performances(self, site: str, performance_ids):
+        """Stop a pending date from being alerted without recording an alert, so
+        last_alerted_at (and the return cooldown) stays as it was."""
+        performance_ids = list(performance_ids)
+        if performance_ids:
+            (self.client.table(f'{site}_performances')
+             .update({'alert_pending': False})
+             .in_('id', performance_ids).execute())
+
     # ------------------------------------------------------------------
     # Slash-command helpers: these log errors and return empty results.
     # ------------------------------------------------------------------

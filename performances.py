@@ -277,6 +277,11 @@ class PerformanceTracker:
 			entry["dates"] = date_labels(entry.pop("_performances"), now=now)
 		return grouped, stale
 
+	def discard_pending(self, performance_ids):
+		"""Drop pending dates that were never delivered. Unlike mark_alerted this
+		leaves last_alerted_at alone, so no return cooldown starts."""
+		self.db.discard_pending_performances(self.site, list(performance_ids))
+
 	def mark_alerted(self, performance_ids, now=None):
 		now = now or datetime.now(timezone.utc)
 		self.db.mark_performances_alerted(self.site, list(performance_ids), now.isoformat())
@@ -316,6 +321,11 @@ def refresh_dates(tracker, pending, fetch_performances, max_alert_fetches=10):
 					f"{tracker.label}: the last {EMPTY_PAGES_WARNING} show pages had no dates; "
 					"the page layout may have changed"
 				)
+		if not performances and not alert_new and not tracker.db.get_performance_states(tracker.site, show_id):
+			# An empty page can't baseline a show that has no dates on record: a later
+			# real page would then announce every existing date. Back off instead.
+			tracker.note_failure(show_id)
+			return performances
 		tracker.record(show_id, performances, alert_new=alert_new)
 		tracker.note_success(show_id)
 		return performances
@@ -343,7 +353,7 @@ def refresh_dates(tracker, pending, fetch_performances, max_alert_fetches=10):
 	try:
 		alerts, stale = tracker.pending_alerts()
 		if stale:
-			tracker.mark_alerted(stale)
+			tracker.discard_pending(stale)
 		return alerts
 	except Exception as e:
 		logger.warning(f"{tracker.label}: could not read pending date alerts: {e}")

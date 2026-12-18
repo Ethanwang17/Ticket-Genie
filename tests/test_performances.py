@@ -170,8 +170,43 @@ class RefreshDatesTests(unittest.TestCase):
         self.assertEqual(self.refresh(), {})
         self.assertFalse(self.db.performance(SITE, "old")["alert_pending"])
 
+    def test_empty_first_page_does_not_baseline_the_show(self):
+        self.pages = {"1": [], "2": [perf("b")], "3": [perf("c")]}
+        self.refresh()
+        self.assertIsNone(self.db.row(SITE, "1").get("dates_checked_at"))
+        self.assertEqual(self.db.get_pending_performances(SITE), [])
+        self.pages["1"] = [perf("a"), perf("a2", day=21)]
+        self.tracker._retry.clear()
+        alerts_ = {}
+        for _ in range(2):
+            alerts_.update(self.refresh())
+        self.assertEqual(alerts_, {})  # the first real page is a silent baseline
+        self.assertEqual(self.db.get_pending_performances(SITE), [])
+        self.assertIsNotNone(self.db.row(SITE, "1")["dates_checked_at"])
+
+    def test_show_whose_page_stays_empty_is_backed_off_and_others_are_checked(self):
+        self.pages = {"1": [], "2": [], "3": [perf("c")]}
+        for _ in range(3):
+            self.refresh()
+        self.assertEqual(self.fetched.count("1"), 1)
+        self.assertEqual(self.fetched.count("2"), 1)
+        self.assertIsNotNone(self.db.row(SITE, "3")["dates_checked_at"])
+        self.assertIsNone(self.db.row(SITE, "1").get("dates_checked_at"))
+        self.assertIn("1", self.tracker._retry)
+
+    def test_baselined_show_with_an_empty_page_still_counts_as_checked(self):
+        for show_id, day in (("1", "01"), ("2", "02"), ("3", "03")):
+            self.db.row(SITE, show_id)["dates_checked_at"] = f"2026-12-{day}T00:00:00+00:00"
+        self.db.seed_performance(SITE, "a", "1")
+        self.pages = {"1": [], "2": [perf("b")], "3": [perf("c")]}
+        self.refresh()
+        self.assertNotEqual(self.db.row(SITE, "1")["dates_checked_at"], "2026-12-01T00:00:00+00:00")
+        self.assertNotIn("1", self.tracker._retry)
+
     def test_many_empty_pages_log_a_warning(self):
         self.pages = {"1": [], "2": [], "3": []}
+        for show_id in self.pages:  # baselined shows, so an empty page still counts as a check
+            self.db.row(SITE, show_id)["dates_checked_at"] = "2026-12-01T00:00:00+00:00"
         with self.assertLogs("performances", level="WARNING") as logs:
             for _ in range(5):
                 self.refresh()
@@ -313,6 +348,28 @@ class ReturningDatesTests(unittest.TestCase):
         alerts_, stale = self.tracker.pending_alerts()
         self.assertEqual(alerts_["1"]["performance_ids"], ["b"])
         self.assertEqual(stale, [])
+
+    def test_discarding_stale_pending_does_not_start_a_cooldown(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+        self.perf_row("b").update(alert_pending=True, first_seen_at=old)
+        refresh_dates(self.tracker, {}, lambda show_id: None)
+        self.assertFalse(self.perf_row("b")["alert_pending"])
+        self.assertIsNone(self.perf_row("b")["last_alerted_at"])
+        self.assertEqual(self.perf_row("b")["first_seen_at"], old)
+        self.page = [perf("a")]
+        for _ in range(3):
+            self.check()
+        self.page = [perf("a"), perf("b")]
+        self.check()
+        self.assertTrue(self.perf_row("b")["alert_pending"])
+
+    def test_really_alerted_date_is_still_held_by_the_cooldown(self):
+        now = datetime.now(timezone.utc)
+        self.perf_row("b").update(alert_pending=True, first_seen_at=now.isoformat())
+        self.tracker.mark_alerted(["b"], now=now - timedelta(hours=1))
+        self.perf_row("b")["missing_checks"] = 3
+        self.check(now=now)
+        self.assertFalse(self.perf_row("b")["alert_pending"])
 
     def test_fresh_pending_date_is_not_rearmed(self):
         fresh = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()

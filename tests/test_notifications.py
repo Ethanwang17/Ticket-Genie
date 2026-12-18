@@ -13,7 +13,7 @@ import notifications
 
 
 NTFY_JOB = {
-    "provider": "ntfy", "config": {"topic": "fixture-topic"},
+    "provider": "ntfy", "config": {"topic": "fixture-topic", "base_url": "https://ntfy.example.invalid"},
     "site": "fillaseat", "show_id": "42", "reason": "dates",
     "recipient_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "mute_version": 1,
     "event": {"name": "Test show", "dates": ["Friday"], "url": "https://example.invalid/show",
@@ -54,7 +54,7 @@ class ProviderTests(unittest.TestCase):
         with patch("notifications.requests.post", return_value=SimpleNamespace(status_code=200, headers={})) as post:
             notifications.send_phone({**NTFY_JOB, "reason": "back"}, None, MUTE_URL, SECRET)
         post.assert_called_once()
-        self.assertEqual(post.call_args.args, ("https://ntfy.sh/",))
+        self.assertEqual(post.call_args.args, ("https://ntfy.example.invalid/",))
         payload = post.call_args.kwargs["json"]
         self.assertEqual(payload["title"], "Test show")
         self.assertEqual(payload["priority"], 4)
@@ -71,6 +71,15 @@ class ProviderTests(unittest.TestCase):
                                      "url": NTFY_JOB["event"]["url"]})
         self.assertEqual(manage, {"action": "view", "label": "Manage muted shows",
                                   "url": "https://ticketgenie.ethanw.dev/"})
+
+    def test_ntfy_without_a_server_url_fails_before_sending(self):
+        for config in ({"topic": "t"}, {"topic": "t", "base_url": ""}, {"topic": "t", "access_token": "tok"}):
+            with patch("notifications.requests.post") as post, \
+                 self.assertRaises(notifications.DeliveryFailure) as caught:
+                notifications.send_phone({**NTFY_JOB, "config": config}, None, MUTE_URL, SECRET)
+            post.assert_not_called()
+            self.assertFalse(caught.exception.retry)
+            self.assertIn("Missing ntfy server URL", str(caught.exception))
 
     def test_ntfy_formats_new_shows_and_new_dates(self):
         ok = SimpleNamespace(status_code=200, headers={})

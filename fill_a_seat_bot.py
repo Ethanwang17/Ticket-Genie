@@ -209,7 +209,8 @@ def fetch_events(session, headers):
 
 def image_is_available(url):
 	"""FillASeat images can appear a little after the event; skip missing ones."""
-	return session.head(url, timeout=5).status_code == 200
+	# A plain request: the image host never gets the logged-in session or its cookies
+	return requests.head(url, timeout=5).status_code == 200
 
 async def notify_users_about_new_shows(new_shows):
 	"""Alert the channel, Pushover and users. Returns the IDs delivered."""

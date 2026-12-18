@@ -1,13 +1,54 @@
 """Tests for the shared scraper helpers."""
 
+import json
 import os
+import stat
+import tempfile
 import unittest
 from unittest.mock import patch
 
+import requests
+
 from scraper_common import (
     POLL_MAX_SECONDS, POLL_MIN_SECONDS, FailureAlerts, Heartbeat, LoginBackoff, ShowCountGuard,
-    in_scrape_window, is_valid_show_id, next_poll_seconds, scrape_hours,
+    in_scrape_window, is_valid_show_id, load_cookies, save_cookies, next_poll_seconds, scrape_hours,
 )
+
+
+class CookieStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "cookies.json")
+
+    def test_cookie_scope_survives_a_round_trip(self):
+        session = requests.Session()
+        session.cookies.set("sid", "fixture", domain="www.example.invalid", path="/account", secure=True)
+        save_cookies(session, self.path)
+        restored = requests.Session()
+        load_cookies(restored, self.path)
+        cookie = next(iter(restored.cookies))
+        self.assertEqual((cookie.name, cookie.value, cookie.domain, cookie.path, cookie.secure),
+                         ("sid", "fixture", "www.example.invalid", "/account", True))
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(os.listdir(self.tmp.name), ["cookies.json"])
+
+    def test_old_format_file_is_ignored_without_crashing(self):
+        with open(self.path, "w") as f:
+            json.dump({"sid": "fixture"}, f)
+        session = requests.Session()
+        load_cookies(session, self.path)
+        self.assertEqual(len(session.cookies), 0)
+
+    def test_expired_cookie_is_not_restored(self):
+        with open(self.path, "w") as f:
+            json.dump([{"name": "sid", "value": "x", "domain": "a.example.invalid", "path": "/",
+                        "secure": True, "expires": 1}], f)
+        session = requests.Session()
+        load_cookies(session, self.path)
+        self.assertEqual(len(session.cookies), 0)
+
+
 
 
 class ShowCountGuardTests(unittest.TestCase):

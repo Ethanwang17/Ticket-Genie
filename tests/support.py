@@ -112,6 +112,11 @@ class FakeTrackingDB:
         for perf_id in ids:
             self._perfs(site)[perf_id].update(alert_pending=False, last_alerted_at=alerted_at)
 
+    def discard_pending_performances(self, site, ids):
+        self._maybe_fail("discard_pending_performances")
+        for perf_id in ids:
+            self._perfs(site)[perf_id]["alert_pending"] = False
+
     # Blacklist lookup used by the alert sender
     def get_houseseats_user_blacklists_for_shows(self, show_ids):
         return {}

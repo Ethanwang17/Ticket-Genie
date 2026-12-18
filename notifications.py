@@ -158,7 +158,9 @@ def send_phone(job, kit, mute_url, mute_secret):
     dates = event.get("dates") or []
     message = "\n".join([event["name"], *dates])
     if job["provider"] == "ntfy":
-        base_url = config.get("base_url", "https://ntfy.sh")
+        base_url = config.get("base_url")
+        if not base_url:
+            raise DeliveryFailure("Missing ntfy server URL", retry=False)
         endpoint = urlsplit(base_url)
         if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username or endpoint.query or endpoint.fragment:
             raise DeliveryFailure("Invalid ntfy HTTPS base URL", retry=False)
