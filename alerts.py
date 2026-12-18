@@ -190,7 +190,8 @@ async def _send_digest(bot, label, shows, send_channel, send_pushover, pushover_
 
 async def deliver_and_mark(label, alerts, *, notify, mark, failure_alerts, send_message):
 	"""Send alerts with notify(alerts) -> delivered IDs, then mark(delivered)
-	in a worker thread. A failure leaves them pending for the next cycle."""
+	in a worker thread. A failure leaves them pending for the next cycle.
+	Returns True only if both steps worked."""
 	try:
 		delivered = await notify(alerts)
 	except Exception as e:
@@ -198,8 +199,10 @@ async def deliver_and_mark(label, alerts, *, notify, mark, failure_alerts, send_
 		message = failure_alerts.failure(f"sending alerts failed: {e}")
 		if message:
 			await send_message(message_text=message)
-		return
+		return False
 	try:
 		await asyncio.to_thread(mark, delivered)
 	except Exception as e:
 		logger.error(f"Failed to mark {label} alerts as sent: {e}", exc_info=True)
+		return False
+	return True

@@ -115,6 +115,49 @@ class RefreshDatesTests(unittest.TestCase):
         self.refresh()
         self.assertIsNone(self.db.row(SITE, "1").get("dates_checked_at"))
 
+    def test_failing_shows_do_not_starve_the_rest_of_the_rotation(self):
+        self.pages = {"3": [perf("c")]}  # shows 1 and 2 always fail
+        for _ in range(3):
+            self.refresh()
+        self.assertEqual(set(self.fetched), {"1", "2", "3"})
+        self.assertIsNotNone(self.db.row(SITE, "3")["dates_checked_at"])
+        # A failed show gets no baseline and no alert
+        self.assertIsNone(self.db.row(SITE, "1").get("dates_checked_at"))
+        self.assertEqual(self.db.get_pending_performances(SITE), [])
+
+    def test_failing_show_is_retried_after_its_backoff_and_backoff_grows(self):
+        self.pages = {}
+        self.refresh()  # shows 1 and 2 fail
+        self.assertEqual(self.fetched, ["1", "2"])
+        first_wait = self.tracker._retry["1"][1]
+        self.fetched.clear()
+        self.refresh()  # only show 3 is left; 1 and 2 are backing off
+        self.assertEqual(self.fetched, ["3"])
+        for show_id in ("1", "2"):  # time passes
+            not_before, backoff = self.tracker._retry[show_id]
+            self.tracker._retry[show_id] = (datetime.now(timezone.utc) - timedelta(seconds=1), backoff)
+        self.fetched.clear()
+        self.refresh()
+        self.assertIn("1", self.fetched)
+        self.assertGreater(self.tracker._retry["1"][1], first_wait)
+
+    def test_backoff_never_exceeds_the_cap(self):
+        now = datetime.now(timezone.utc)
+        for _ in range(20):
+            self.tracker.note_failure("1", now)
+        self.assertEqual(self.tracker._retry["1"][1], timedelta(hours=1))
+
+    def test_backoff_clears_after_a_successful_check(self):
+        self.pages = {}
+        self.refresh()
+        self.assertIn("1", self.tracker._retry)
+        self.pages = {"1": [perf("a")], "2": [perf("b")], "3": [perf("c")]}
+        self.tracker._retry["1"] = (datetime.now(timezone.utc) - timedelta(seconds=1), timedelta(minutes=5))
+        self.fetched.clear()
+        self.refresh()
+        self.assertNotIn("1", self.tracker._retry)
+        self.assertIsNotNone(self.db.row(SITE, "1")["dates_checked_at"])
+
     def test_errors_never_escape(self):
         def broken(show_id):
             raise RuntimeError("site down")

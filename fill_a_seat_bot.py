@@ -316,30 +316,33 @@ async def run_fillaseat_cycle():
 	if warning:
 		# The show-count guard ignored this scrape's absences; it alerts on its own
 		await send_discord_message(warning)
-	else:
-		recovered = failure_alerts.success()
-		if recovered:
-			await send_discord_message(recovered)
 
 	# Best effort: dates for these alerts, and a couple of show pages for new dates
 	date_alerts = await asyncio.to_thread(refresh_dates, performance_tracker, pending, fetch_show_performances)
 
+	handed_off = True
 	if not pending and not date_alerts:
 		logger.info("No new shows found in this cycle")
-		return
-	if queue_enabled():
+	elif queue_enabled():
+		# A failure here raises, so the loop counts it and the failure counter keeps growing
 		await asyncio.to_thread(enqueue_alerts, db, tracker.site, pending, date_alerts)
-		return
-	common = dict(failure_alerts=failure_alerts, send_message=send_discord_message)
-	if pending:
-		# Small delay to allow new images to become available
-		await asyncio.sleep(5)
-		await deliver_and_mark("FillASeat", pending, notify=notify_users_about_new_shows, mark=tracker.mark_alerted, **common)
-	if date_alerts:
-		def mark_dates(delivered):
-			performance_tracker.mark_alerted(
-				[pid for show_id in delivered for pid in date_alerts[show_id]["performance_ids"]])
-		await deliver_and_mark("FillASeat date", date_alerts, notify=notify_users_about_new_shows, mark=mark_dates, **common)
+	else:
+		common = dict(failure_alerts=failure_alerts, send_message=send_discord_message)
+		if pending:
+			# Small delay to allow new images to become available
+			await asyncio.sleep(5)
+			handed_off &= await deliver_and_mark("FillASeat", pending, notify=notify_users_about_new_shows, mark=tracker.mark_alerted, **common)
+		if date_alerts:
+			def mark_dates(delivered):
+				performance_tracker.mark_alerted(
+					[pid for show_id in delivered for pid in date_alerts[show_id]["performance_ids"]])
+			handed_off &= await deliver_and_mark("FillASeat date", date_alerts, notify=notify_users_about_new_shows, mark=mark_dates, **common)
+
+	# Only a cycle that got its alerts handed off counts as healthy
+	if handed_off and not warning:
+		recovered = failure_alerts.success()
+		if recovered:
+			await send_discord_message(recovered)
 
 async def fillaseat_task_iteration():
 	# Pick a fresh random wait before the next cycle

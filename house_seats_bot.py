@@ -92,9 +92,13 @@ heartbeat = Heartbeat("houseseats", "HOUSESEATS_HEARTBEAT_URL")
 # Whether the shows endpoint splits its list into pages (via start=). Unknown
 # until a fetch asks for a second page. page_size is the first page's length at
 # that check: when paged, later cycles only ask for more after a full first
-# page; when not paged, the check runs again once the list grows past it.
+# page; when not paged, the check runs again once the list grows past it, and
+# at least every HOUSESEATS_REPROBE_SECONDS (a first page that is already full
+# can hide a second page that appears later without the first page growing).
 houseseats_paging = None
 houseseats_page_size = None
+houseseats_paging_checked_at = None  # time.monotonic() of the last decision
+HOUSESEATS_REPROBE_SECONDS = 3600
 
 def get_session():
 	global session
@@ -137,17 +141,22 @@ def fetch_page(session, start):
 
 def fetch_shows(session):
 	"""Return the (show_id, name) pairs on every page of the upcoming shows list."""
-	global houseseats_paging, houseseats_page_size
+	global houseseats_paging, houseseats_page_size, houseseats_paging_checked_at
 
 	shows = fetch_page(session, 0)
 	if not shows:
 		raise HouseSeatsEmptyList("Shows request returned no shows")
 
 	if houseseats_paging is False:
-		if len(shows) <= houseseats_page_size:
+		stale = (houseseats_paging_checked_at is not None
+			and time.monotonic() - houseseats_paging_checked_at >= HOUSESEATS_REPROBE_SECONDS)
+		if len(shows) <= houseseats_page_size and not stale:
 			return shows
-		# The list has grown since we decided it isn't paged; check again
-		logger.info(f"HouseSeats list grew to {len(shows)} shows; checking again whether it is paged")
+		if len(shows) > houseseats_page_size:
+			# The list has grown since we decided it isn't paged; check again
+			logger.info(f"HouseSeats list grew to {len(shows)} shows; checking again whether it is paged")
+		else:
+			logger.info("HouseSeats list was last checked for pages a while ago; checking again whether it is paged")
 		houseseats_paging = None
 	elif houseseats_paging and len(shows) < houseseats_page_size:
 		return shows  # the first page wasn't full, so there is no second page
@@ -163,6 +172,7 @@ def fetch_shows(session):
 			# Does start= give us more shows?
 			houseseats_paging = bool(new_rows)
 			houseseats_page_size = first_page_size
+			houseseats_paging_checked_at = time.monotonic()
 			if houseseats_paging:
 				logger.info(f"HouseSeats shows list is paged ({first_page_size} per page); fetching every page")
 			else:
@@ -264,28 +274,31 @@ async def run_houseseats_cycle():
 	if warning:
 		# The show-count guard ignored this scrape's absences; it alerts on its own
 		await send_discord_message(message_text=warning)
-	else:
-		recovered = failure_alerts.success()
-		if recovered:
-			await send_discord_message(message_text=recovered)
 
 	# Best effort: dates for these alerts, and a couple of show pages for new dates
 	date_alerts = await asyncio.to_thread(refresh_dates, performance_tracker, pending, fetch_show_performances)
 
+	handed_off = True
 	if not pending and not date_alerts:
 		logger.info("No new shows found in this cycle")
-		return
-	if queue_enabled():
+	elif queue_enabled():
+		# A failure here raises, so the loop counts it and the failure counter keeps growing
 		await asyncio.to_thread(enqueue_alerts, db, tracker.site, pending, date_alerts)
-		return
-	common = dict(failure_alerts=failure_alerts, send_message=send_discord_message)
-	if pending:
-		await deliver_and_mark("HouseSeats", pending, notify=notify_users_about_new_shows, mark=tracker.mark_alerted, **common)
-	if date_alerts:
-		def mark_dates(delivered):
-			performance_tracker.mark_alerted(
-				[pid for show_id in delivered for pid in date_alerts[show_id]["performance_ids"]])
-		await deliver_and_mark("HouseSeats date", date_alerts, notify=notify_users_about_new_shows, mark=mark_dates, **common)
+	else:
+		common = dict(failure_alerts=failure_alerts, send_message=send_discord_message)
+		if pending:
+			handed_off &= await deliver_and_mark("HouseSeats", pending, notify=notify_users_about_new_shows, mark=tracker.mark_alerted, **common)
+		if date_alerts:
+			def mark_dates(delivered):
+				performance_tracker.mark_alerted(
+					[pid for show_id in delivered for pid in date_alerts[show_id]["performance_ids"]])
+			handed_off &= await deliver_and_mark("HouseSeats date", date_alerts, notify=notify_users_about_new_shows, mark=mark_dates, **common)
+
+	# Only a cycle that got its alerts handed off counts as healthy
+	if handed_off and not warning:
+		recovered = failure_alerts.success()
+		if recovered:
+			await send_discord_message(message_text=recovered)
 
 async def notify_users_about_new_shows(new_shows):
 	"""Alert the channel, Pushover and users. Returns the IDs delivered."""

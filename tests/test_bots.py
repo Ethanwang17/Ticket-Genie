@@ -11,6 +11,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -115,6 +116,7 @@ class HouseSeatsTests(BotTestCase):
         # Most tests use a one-page list; the paging tests set this themselves
         h.houseseats_paging = False
         h.houseseats_page_size = 100
+        h.houseseats_paging_checked_at = None
         self.notified, self.messages = [], []
         self.deliver = True
         # Date checks have their own tests; here they would use up the scripted replies
@@ -212,6 +214,33 @@ class HouseSeatsTests(BotTestCase):
         self.run_cycles([session], 1)
         self.assertEqual(len(session.urls), 2)  # page 1 + a fresh check
         self.assertEqual(self.house.houseseats_page_size, 3)
+
+    def test_unpaged_list_is_probed_again_after_the_interval_even_if_it_did_not_grow(self):
+        # A full first page stays the same size while a second page appears
+        h = self.house
+        h.houseseats_page_size = 2
+        h.houseseats_paging_checked_at = time.monotonic()
+        recent = ScriptedSession(gets=[shows_page(1, 2)])
+        self.run_cycles([recent], 1)
+        self.assertEqual(len(recent.urls), 1)  # too soon to look again
+        self.assertFalse(h.houseseats_paging)
+
+        h.houseseats_paging_checked_at = time.monotonic() - h.HOUSESEATS_REPROBE_SECONDS - 1
+        h.session = None
+        session = ScriptedSession(gets=[shows_page(1, 2), shows_page(3), shows_page(3)])
+        self.run_cycles([session], 1)
+        self.assertTrue(h.houseseats_paging)
+        self.assertEqual(self.notified, [{"1", "2"}, {"3"}])  # the show on page two is picked up
+        self.assertIn("start=2", session.urls[1])
+
+    def test_reprobe_that_finds_no_second_page_restarts_the_interval(self):
+        h = self.house
+        h.houseseats_page_size = 2
+        h.houseseats_paging_checked_at = time.monotonic() - h.HOUSESEATS_REPROBE_SECONDS - 1
+        session = ScriptedSession(gets=[shows_page(1, 2)] * 3)
+        self.run_cycles([session], 2)
+        self.assertFalse(h.houseseats_paging)
+        self.assertEqual(len(session.urls), 3)  # page 1 + probe, then page 1 only
 
     # --- Database failures ---
 
@@ -390,6 +419,42 @@ class CommonTests(BotTestCase):
                 asyncio.get_event_loop().run_until_complete(getattr(module, f"run_{site}_cycle")())
                 enqueue.assert_called_once_with(module.db, site, pending, dates)
                 legacy.assert_not_called()
+
+    def test_repeated_enqueue_failures_accumulate_and_stop_the_green_heartbeat(self):
+        self.addCleanup(asyncio.set_event_loop, asyncio.new_event_loop())  # asyncio.run unsets the loop others use
+        pending = {"42": {"reason": "new", "occurrence_id": "fixture"}}
+        for module, site, loop in ((self.house, "houseseats", "scraping_task"), (self.fill, "fillaseat", "fillaseat_task")):
+            with self.subTest(site=site):
+                module.failure_alerts = module.FailureAlerts(module.failure_alerts.site)
+                beats, sent = [], []
+                with patch.dict(os.environ, {"ALERT_DELIVERY_MODE": "queue"}), \
+                     patch.object(module, f"scrape_{site}", return_value=(pending, None)), \
+                     patch.object(module, "refresh_dates", return_value={}), \
+                     patch.object(module, "enqueue_alerts", side_effect=RuntimeError("rpc broken")), \
+                     patch.object(module, f"{loop}_iteration" if loop == "scraping_task" else "fillaseat_task_iteration",
+                                  getattr(module, f"run_{site}_cycle")), \
+                     patch.object(module.heartbeat, "beat", side_effect=lambda up, msg: beats.append(up)), \
+                     patch.object(module, "send_discord_message", lambda *a, **k: sent.append(1) or asyncio.sleep(0, True)):
+                    for _ in range(5):
+                        asyncio.run(getattr(module, loop).coro())
+                self.assertEqual(module.failure_alerts.consecutive_failures, 5)
+                self.assertTrue(module.failure_alerts.alerted)
+                self.assertEqual(len(sent), 1)  # the existing failure warning went out once
+                self.assertEqual(beats[2:], [False, False, False])  # no green heartbeat once it is failing
+
+    def test_handed_off_cycle_resets_the_failure_counter(self):
+        self.addCleanup(asyncio.set_event_loop, asyncio.new_event_loop())  # asyncio.run unsets the loop others use
+        pending = {"42": {"reason": "new", "occurrence_id": "fixture"}}
+        for module, site in ((self.house, "houseseats"), (self.fill, "fillaseat")):
+            with self.subTest(site=site):
+                module.failure_alerts = module.FailureAlerts(module.failure_alerts.site)
+                module.failure_alerts.failure("earlier")
+                with patch.dict(os.environ, {"ALERT_DELIVERY_MODE": "queue"}), \
+                     patch.object(module, f"scrape_{site}", return_value=(pending, None)), \
+                     patch.object(module, "refresh_dates", return_value={}), \
+                     patch.object(module, "enqueue_alerts"):
+                    asyncio.run(getattr(module, f"run_{site}_cycle")())
+                self.assertEqual(module.failure_alerts.consecutive_failures, 0)
 
     def test_every_scraper_http_call_has_a_timeout(self):
         for filename in ("house_seats_bot.py", "fill_a_seat_bot.py", "bot_common.py"):

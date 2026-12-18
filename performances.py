@@ -47,6 +47,10 @@ RETURN_COOLDOWN = timedelta(hours=6)
 # than this (an hour of margin) are dropped so they cannot shorten or expire
 # the window of a fresh date batched with them.
 PENDING_MAX_AGE = timedelta(hours=5)
+# A show whose page can't be read is left alone for a while so it doesn't
+# keep taking the rotation's slots: 5 minutes, doubling to at most an hour.
+RETRY_BACKOFF_MIN = timedelta(minutes=5)
+RETRY_BACKOFF_MAX = timedelta(hours=1)
 
 
 def _label(moment):
@@ -158,12 +162,28 @@ class PerformanceTracker:
 		self.label = label
 		self.shows_per_cycle = shows_per_cycle
 		self.track_returns = track_returns
+		# show_id -> (not_before, backoff): kept in memory, so a restart retries everything
+		self._retry = {}
 
-	def shows_due(self, exclude=()):
-		"""Listed shows whose dates were checked longest ago (never-checked first)."""
+	def note_failure(self, show_id, now=None):
+		"""A show's page couldn't be read: leave it out of the rotation for a while."""
+		now = now or datetime.now(timezone.utc)
+		previous = self._retry.get(show_id)
+		backoff = min(previous[1] * 2, RETRY_BACKOFF_MAX) if previous else RETRY_BACKOFF_MIN
+		self._retry[show_id] = (now + backoff, backoff)
+
+	def note_success(self, show_id):
+		self._retry.pop(show_id, None)
+
+	def shows_due(self, exclude=(), now=None):
+		"""Listed shows whose dates were checked longest ago (never-checked first),
+		skipping shows still backing off after a failed page."""
+		now = now or datetime.now(timezone.utc)
 		exclude = set(exclude)
-		rows = self.db.get_shows_due_for_date_check(self.site, self.shows_per_cycle + len(exclude))
-		return [row for row in rows if row["id"] not in exclude][:self.shows_per_cycle]
+		backing_off = {show_id for show_id, (not_before, _) in self._retry.items() if not_before > now}
+		rows = self.db.get_shows_due_for_date_check(
+			self.site, self.shows_per_cycle + len(exclude) + len(backing_off))
+		return [row for row in rows if row["id"] not in exclude and row["id"] not in backing_off][:self.shows_per_cycle]
 
 	def record(self, show_id, performances, alert_new, now=None):
 		"""Store a show's performances. New ones are marked for an alert only if
@@ -279,8 +299,13 @@ def refresh_dates(tracker, pending, fetch_performances, max_alert_fetches=10):
 	Returns the pending date alerts, as PerformanceTracker.pending_alerts does.
 	"""
 	def check(show_id, alert_new):
-		performances = fetch_performances(show_id)
+		try:
+			performances = fetch_performances(show_id)
+		except Exception:
+			tracker.note_failure(show_id)
+			raise
 		if performances is None:
+			tracker.note_failure(show_id)
 			return None
 		if performances:
 			tracker.empty_pages = 0
@@ -292,6 +317,7 @@ def refresh_dates(tracker, pending, fetch_performances, max_alert_fetches=10):
 					"the page layout may have changed"
 				)
 		tracker.record(show_id, performances, alert_new=alert_new)
+		tracker.note_success(show_id)
 		return performances
 
 	if pending and len(pending) <= max_alert_fetches:
